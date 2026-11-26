@@ -6,7 +6,8 @@ import re
 import sys
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import ttk, messagebox
+from datetime import datetime
+from tkinter import ttk, messagebox, simpledialog
 
 from collapse import CollapseCircle, CIRCLES
 from memo import NoteManager
@@ -41,9 +42,13 @@ TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 # 설정 / 시간표 데이터
 # ---------------------------------------------------------------------------
 
-def default_blocks():
-    """기본 시간표 (조회 + 1~7교시 + 점심시간)."""
-    return [
+def default_groups():
+    """기본 요일별 시간표.
+
+    - 화/목: 7교시까지 운영 + 16:30 퇴근
+    - 월/수/금: 6교시까지만 운영 + 16:30 퇴근
+    """
+    base = [
         {"name": "조회시간", "start": "08:40", "end": "08:50"},
         {"name": "1교시", "start": "09:00", "end": "09:45"},
         {"name": "2교시", "start": "09:55", "end": "10:40"},
@@ -52,14 +57,23 @@ def default_blocks():
         {"name": "점심시간", "start": "12:30", "end": "13:35"},
         {"name": "5교시", "start": "13:35", "end": "14:20"},
         {"name": "6교시", "start": "14:30", "end": "15:15"},
-        {"name": "7교시", "start": "15:25", "end": "16:10"},
+    ]
+    return [
+        {"name": "화/목 시간표", "days": [1, 3],    # 화 · 목
+         "blocks": [dict(b) for b in base] + [
+             {"name": "7교시", "start": "15:25", "end": "16:10"},
+             {"name": "퇴근", "start": "16:10", "end": "16:30"},
+         ]},
+        {"name": "월/수/금 시간표", "days": [0, 2, 4],  # 월 · 수 · 금
+         "blocks": [dict(b) for b in base] + [
+             {"name": "퇴근", "start": "15:15", "end": "16:30"},
+         ]},
     ]
 
 
 def default_config():
     return {
-        "blocks": default_blocks(),
-        "days": [0, 1, 2, 3, 4],
+        "groups": default_groups(),
         "warn_minutes": 5,
         "sound": False,
         "opacity": 0.97,
@@ -78,6 +92,11 @@ def load_config():
     d = default_config()
     for k, v in d.items():
         cfg.setdefault(k, v)
+    # 구버전 단일 시간표 설정은 요일별 기본 시간표로 교체
+    cfg.pop("blocks", None)
+    cfg.pop("days", None)
+    if not cfg.get("groups"):
+        cfg["groups"] = default_groups()
     return cfg
 
 
@@ -126,6 +145,14 @@ def sorted_blocks(blocks):
     return out
 
 
+def group_for_today(groups, weekday):
+    """오늘 요일이 속한 시간표 그룹 (앞쪽 그룹 우선)."""
+    for g in groups:
+        if weekday in g.get("days", []):
+            return g
+    return None
+
+
 # ---------------------------------------------------------------------------
 # 현재 상태 계산
 # ---------------------------------------------------------------------------
@@ -133,14 +160,14 @@ def sorted_blocks(blocks):
 def compute_status(blocks, now_min, now_sec, today_active=True):
     """now_min: 자정 기준 분, now_sec: 초. 상태 dict 반환."""
     sec_of_day = now_min * 60 + now_sec
-    if not blocks:
-        return {"state": "noschedule", "title": "시간표 없음",
-                "countdown": None, "progress": None,
-                "spans": [("설정에서 시간표를 입력해 주세요", "t")]}
     if not today_active:
         return {"state": "rest", "title": "휴식일",
                 "countdown": None, "progress": None,
                 "spans": [("오늘은 시간표가 없는 날이에요", "t")]}
+    if not blocks:
+        return {"state": "noschedule", "title": "시간표 없음",
+                "countdown": None, "progress": None,
+                "spans": [("설정에서 시간표를 입력해 주세요", "t")]}
 
     first, last = blocks[0], blocks[-1]
 
@@ -150,11 +177,17 @@ def compute_status(blocks, now_min, now_sec, today_active=True):
             remain = b["end"] * 60 - sec_of_day
             total = (b["end"] - b["start"]) * 60
             nxt = next((x for x in blocks if x["start"] >= b["end"]), None)
-            spans = [(min_to_hm(b["end"]), "time"), (" 종료", "t")]
-            if nxt:
-                spans += [("  ·  다음: ", "t"), (nxt["name"], "t"), (" ", "t"),
-                          (min_to_hm(nxt["start"]), "time")]
-            return {"state": "in", "title": f"지금 · {b['name']}", "block": b,
+            if b["name"] == "퇴근":
+                # 퇴근 블록: "지금 · 퇴근" 대신 퇴근까지 남은 시간을 보여줌
+                spans = [("오늘 ", "t"), (min_to_hm(b["end"]), "time"), (" 퇴근", "t")]
+                title = "퇴근까지"
+            else:
+                spans = [(min_to_hm(b["end"]), "time"), (" 종료", "t")]
+                if nxt:
+                    spans += [("  ·  다음: ", "t"), (nxt["name"], "t"), (" ", "t"),
+                              (min_to_hm(nxt["start"]), "time")]
+                title = f"지금 · {b['name']}"
+            return {"state": "in", "title": title, "block": b,
                     "countdown": remain, "progress": 1 - remain / total, "spans": spans}
 
     # 일정 시작 전
@@ -182,10 +215,14 @@ def compute_status(blocks, now_min, now_sec, today_active=True):
             break
     remain = nxt["start"] * 60 - sec_of_day
     gap = (nxt["start"] - prev["end"]) * 60 if prev else remain
+    if nxt["name"] == "퇴근":
+        spans = [("오늘 ", "t"), (min_to_hm(nxt["start"]), "time"), (" 퇴근", "t")]
+    else:
+        spans = [("다음: ", "t"), (nxt["name"], "t"), (" ", "t"),
+                 (min_to_hm(nxt["start"]), "time"), (" 시작", "t")]
     return {"state": "gap", "title": "쉬는 시간",
             "countdown": remain, "progress": 1 - remain / max(1, gap),
-            "spans": [("다음: ", "t"), (nxt["name"], "t"), (" ", "t"),
-                      (min_to_hm(nxt["start"]), "time"), (" 시작", "t")]}
+            "spans": spans}
 
 
 # ---------------------------------------------------------------------------
@@ -290,6 +327,8 @@ class Widget:
 
         # 포스트잇 메모 (자동 저장 · 시작 시 복원)
         self.notes = NoteManager(self.root, os.path.join(CONFIG_DIR, "notes.json"))
+        self.notes.timer_state = lambda: self._circle is not None
+        self.notes.show_timer = self.restore
         self.notes.restore()
         self.apply_layer()
 
@@ -369,7 +408,7 @@ class Widget:
 
     def collapse(self):
         self.root.withdraw()
-        self._circle = CollapseCircle(self.root, "⏰", C_BG, "#4a4f61", self.restore)
+        self._circle = CollapseCircle(self.root, "timer", self.restore)
         self.apply_layer()
 
     def restore(self):
@@ -414,11 +453,13 @@ class Widget:
 
     # -- 업데이트 ---------------------------------------------------------
     def tick(self):
-        from datetime import datetime
         now = datetime.now()
-        blocks = sorted_blocks(self.cfg["blocks"]) if self.cfg["blocks"] else []
-        active = (now.weekday() in self.cfg.get("days", list(range(7))))
-        st = compute_status(blocks, now.hour * 60 + now.minute, now.second, active)
+        group = group_for_today(self.cfg.get("groups", []), now.weekday())
+        try:
+            blocks = sorted_blocks(group["blocks"]) if group and group.get("blocks") else []
+        except Exception:
+            blocks = []
+        st = compute_status(blocks, now.hour * 60 + now.minute, now.second, group is not None)
 
         # 색상 (정리 알림: 끝나기 N분 전 노랑, 1분 전 빨강)
         bg = C_BG
@@ -574,6 +615,11 @@ class SettingsWindow(tk.Toplevel):
             pass
 
         self.row_entries = []
+        # 편집 중인 요일별 시간표 그룹 (저장 전까지는 사본만 다룸)
+        self.groups = json.loads(json.dumps(self.widget.cfg.get("groups", [])))
+        if not self.groups:
+            self.groups = default_groups()
+        self.group_idx = 0
 
         nb = ttk.Notebook(self)
         nb.pack(fill="both", expand=True, padx=10, pady=10)
@@ -589,6 +635,10 @@ class SettingsWindow(tk.Toplevel):
         self._build_gen_tab()
         self._build_opts_tab()
 
+        # 오늘 요일의 시간표를 먼저 보여줌
+        tg = group_for_today(self.groups, datetime.now().weekday())
+        self._load_group(self.groups.index(tg) if tg else 0)
+
         bar = tk.Frame(self, bg="#f4f5f8")
         bar.pack(fill="x", padx=10, pady=(0, 12))
         tk.Button(bar, text="저장", command=self.save, bg=C_ACCENT, fg="#20222c",
@@ -599,6 +649,33 @@ class SettingsWindow(tk.Toplevel):
     # -- 시간표 탭 ---------------------------------------------------------
     def _build_table_tab(self):
         f = self.tab_table
+
+        # -- 요일별 시간표 그룹 선택 --
+        grow = tk.Frame(f)
+        grow.pack(fill="x", padx=10, pady=(10, 2))
+        tk.Label(grow, text="요일별 시간표", font=("Segoe UI", 10, "bold")).pack(side="left")
+        self.group_combo = ttk.Combobox(grow, state="readonly", width=16, font=("Segoe UI", 10))
+        self.group_combo.pack(side="left", padx=8)
+        self.group_combo.bind("<<ComboboxSelected>>",
+                              lambda e: self._load_group(self.group_combo.current()))
+        tk.Button(grow, text="＋ 새 그룹", command=self.add_group, bd=0).pack(side="left", padx=2)
+        tk.Button(grow, text="이름 바꾸기", command=self.rename_group, bd=0).pack(side="left", padx=2)
+        tk.Button(grow, text="그룹 삭제", command=self.del_group, bd=0, fg="#b03a3a").pack(side="left", padx=2)
+        self._refresh_combo()
+
+        # -- 이 시간표가 쓰이는 요일 --
+        drow = tk.Frame(f)
+        drow.pack(fill="x", padx=10, pady=(6, 2))
+        tk.Label(drow, text="사용 요일", font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.day_vars = []
+        for i, d in enumerate(DAYS_KR):
+            var = tk.BooleanVar(value=False)
+            tk.Checkbutton(drow, text=d, variable=var,
+                           command=lambda idx=i: self._toggle_day(idx)).pack(side="left")
+            self.day_vars.append(var)
+        tk.Label(drow, text="※ 같은 요일은 한 시간표에만 속해요", fg="#8a8f9e",
+                 font=("Segoe UI", 8)).pack(side="right")
+
         head = tk.Frame(f)
         head.pack(fill="x", padx=10, pady=(10, 4))
         for label, w in (("이름", 22), ("시작", 8), ("종료", 8)):
@@ -619,11 +696,75 @@ class SettingsWindow(tk.Toplevel):
         self.scroll.pack(fill="both", expand=True)
         self._rebuild_rows()
 
+    # -- 그룹 / 행 편집 도우미 ----------------------------------------------
+    def _refresh_combo(self):
+        self.group_combo["values"] = [g.get("name", "") for g in self.groups]
+        self.group_combo.current(self.group_idx)
+
+    def _collect_rows(self):
+        rows = []
+        for _, e_name, e_start, e_end in self.row_entries:
+            name = e_name.get().strip()
+            s = e_start.get().strip()
+            e = e_end.get().strip()
+            if not name and not s and not e:
+                continue
+            if not s and not e:
+                continue
+            rows.append({"name": name or "일정", "start": s, "end": e})
+        return rows
+
+    def _load_group(self, idx):
+        if not self.groups:
+            return
+        if self.row_entries and 0 <= self.group_idx < len(self.groups):
+            self.groups[self.group_idx]["blocks"] = self._collect_rows()
+        self.group_idx = max(0, min(idx, len(self.groups) - 1))
+        g = self.groups[self.group_idx]
+        self._refresh_combo()
+        for i, var in enumerate(self.day_vars):
+            var.set(i in g.get("days", []))
+        self._rebuild_rows()
+
+    def _toggle_day(self, idx):
+        on = self.day_vars[idx].get()
+        for gi, g in enumerate(self.groups):
+            days = set(g.get("days", []))
+            if gi == self.group_idx:
+                (days.add if on else days.discard)(idx)
+            elif on:
+                days.discard(idx)   # 요일은 한 그룹에만 속하게
+            g["days"] = sorted(days)
+
+    def add_group(self):
+        src = self.groups[self.group_idx] if self.groups else {"blocks": [], "days": []}
+        self.groups.append({"name": f"새 시간표 {len(self.groups) + 1}", "days": [],
+                            "blocks": json.loads(json.dumps(src.get("blocks", [])))})
+        self._load_group(len(self.groups) - 1)
+
+    def rename_group(self):
+        name = simpledialog.askstring("이름 바꾸기", "시간표 이름:",
+                                      initialvalue=self.groups[self.group_idx].get("name", ""),
+                                      parent=self)
+        if name and name.strip():
+            self.groups[self.group_idx]["name"] = name.strip()
+            self._refresh_combo()
+
+    def del_group(self):
+        if len(self.groups) <= 1:
+            messagebox.showerror("삭제 불가", "시간표 그룹은 최소 1개가 있어야 해요", parent=self)
+            return
+        g = self.groups[self.group_idx]
+        if not messagebox.askyesno("그룹 삭제", f"'{g.get('name', '')}' 시간표를 삭제할까요?", parent=self):
+            return
+        self.groups.pop(self.group_idx)
+        self._load_group(min(self.group_idx, len(self.groups) - 1))
+
     def _rebuild_rows(self):
         for child in self.rows_frame.winfo_children():
             child.destroy()
         self.row_entries = []
-        for b in self.widget.cfg.get("blocks", []):
+        for b in self.groups[self.group_idx]["blocks"]:
             self._make_row(b.get("name", ""), b.get("start", ""), b.get("end", ""))
 
     def _make_row(self, name, start, end):
@@ -732,7 +873,7 @@ class SettingsWindow(tk.Toplevel):
             if i < count:
                 t += brk
 
-        self.widget.cfg["blocks"] = blocks
+        self.groups[self.group_idx]["blocks"] = blocks
         self._rebuild_rows()
         messagebox.showinfo("완료", f"{count}교시 시간표를 만들었어요. '저장'을 눌러 적용하세요.", parent=self)
 
@@ -753,16 +894,6 @@ class SettingsWindow(tk.Toplevel):
         self.sound_var = tk.BooleanVar(value=self.widget.cfg.get("sound", False))
         tk.Checkbutton(f, text="알림음 켜기 (정리 시간에 부드러운 삑 소리)",
                        variable=self.sound_var, font=("Segoe UI", 10)).pack(anchor="w", padx=14, pady=6)
-
-        tk.Label(f, text="시간표를 쓰는 요일", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
-        days_row = tk.Frame(f)
-        days_row.pack(anchor="w", padx=14)
-        self.day_vars = []
-        current = self.widget.cfg.get("days", [0, 1, 2, 3, 4])
-        for i, d in enumerate(DAYS_KR):
-            var = tk.BooleanVar(value=(i in current))
-            tk.Checkbutton(days_row, text=d, variable=var).pack(side="left")
-            self.day_vars.append(var)
 
         tk.Label(f, text="위젯 투명도", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
         self.alpha_var = tk.DoubleVar(value=float(self.widget.cfg.get("opacity", 0.97)))
@@ -786,30 +917,27 @@ class SettingsWindow(tk.Toplevel):
     # -- 저장 --------------------------------------------------------------
     def save(self):
         try:
-            blocks = []
-            for _, e_name, e_start, e_end in self.row_entries:
-                name = e_name.get().strip()
-                s = e_start.get().strip()
-                e = e_end.get().strip()
-                if not name and not s and not e:
-                    continue
-                if not s and not e:
-                    continue
-                blocks.append({"name": name or "일정", "start": s, "end": e})
-            blocks = [{"name": b["name"], "start": min_to_hm(b["start"]), "end": min_to_hm(b["end"])}
-                      for b in sorted_blocks(blocks)]
+            if 0 <= self.group_idx < len(self.groups):
+                self.groups[self.group_idx]["blocks"] = self._collect_rows()
+            for g in self.groups:
+                try:
+                    g["blocks"] = [{"name": b["name"], "start": min_to_hm(b["start"]), "end": min_to_hm(b["end"])}
+                                   for b in sorted_blocks(g.get("blocks", []))]
+                except Exception as ex:
+                    raise ValueError(f"'{g.get('name', '')}' 시간표: {ex}")
+            if not any(g.get("days") for g in self.groups):
+                raise ValueError("요일을 하나 이상 선택해 주세요")
             warn = int(self.warn_var.get())
             if not (1 <= warn <= 15):
                 raise ValueError("정리 알림 시간은 1~15분 사이여야 해요")
-            days = [i for i, v in enumerate(self.day_vars) if v.get()]
-            if not days:
-                raise ValueError("요일을 하나 이상 선택해 주세요")
             alpha = float(self.alpha_var.get())
         except Exception as ex:
             messagebox.showerror("오류", f"입력을 확인해 주세요\n{ex}", parent=self)
             return
 
-        self.widget.cfg["blocks"] = blocks
+        self.widget.cfg["groups"] = self.groups
+        self.widget.cfg.pop("blocks", None)
+        self.widget.cfg.pop("days", None)
         self.widget.cfg["warn_minutes"] = warn
         self.widget.cfg["sound"] = bool(self.sound_var.get())
         self.widget.cfg["days"] = days

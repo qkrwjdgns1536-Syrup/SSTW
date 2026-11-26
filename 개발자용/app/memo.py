@@ -245,14 +245,44 @@ class StickyNote(tk.Toplevel):
         first = (self.note.get("text") or "").strip().splitlines()
         return first[0][:12] if first else "제목 없는 메모"
 
-    # -- 닫기 / 삭제 (✕ 는 내용을 지우지 않는다) ---------------------------
+    # -- 닫기 / 삭제 (✕ 는 실수 방지를 위해 선택지를 물어봄) ----------------
     def close(self):
-        """창 닫기. 내용이 완전히 비어 있을 때만 메모 자체를 삭제."""
+        """✕ — 내용이 있으면 안전 선택 대화상자를 띄운다."""
         self.save_now()
         if not self.text.get("1.0", "end-1c").strip():
+            # 빈 메모: 잃을 내용이 없으므로 바로 정리
             self.manager.delete_note(self)
-        else:
-            self.manager.close_note(self)
+            return
+        self._ask_close()
+
+    def _ask_close(self):
+        """삭제 경고 — '닫기만(안전)' vs '완전 삭제'를 명시적으로 선택."""
+        dlg = tk.Toplevel(self)
+        dlg.title("메모 닫기")
+        dlg.wm_attributes("-topmost", True)
+        dlg.configure(bg="#fffbe0")
+        dlg.geometry("380x190")
+        dlg.resizable(False, False)
+        tk.Label(dlg, text="⚠ 이 메모를 어떻게 할까요?",
+                 font=("Malgun Gothic", 11, "bold"), bg="#fffbe0", fg=NOTE_TEXT
+                 ).pack(pady=(18, 8))
+        tk.Label(dlg, text="닫기만 하기 — 내용은 저장되어 있어요 (안전)\n"
+                           "완전 삭제 — 메모가 사라져요 (되돌릴 수 없음)",
+                 font=("Malgun Gothic", 9), bg="#fffbe0", fg=NOTE_MUTE,
+                 justify="left").pack()
+        btns = tk.Frame(dlg, bg="#fffbe0")
+        btns.pack(pady=14)
+        safe = tk.Button(btns, text="닫기만 하기 (권장)", width=16,
+                         command=lambda: (dlg.destroy(), self.manager.close_note(self)),
+                         font=("Malgun Gothic", 10))
+        safe.pack(side="left", padx=6)
+        tk.Button(btns, text="완전 삭제", width=12, fg="#b03a3a",
+                  command=lambda: (dlg.destroy(), self.manager.delete_note(self)),
+                  font=("Malgun Gothic", 10)).pack(side="left", padx=6)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        dlg.grab_set()
+        safe.focus_set()
 
     def delete_permanently(self):
         """확인 후 이 메모를 완전히 삭제."""
@@ -323,6 +353,8 @@ class NoteManager:
         self.layer = "top"
         self.collapsed = []      # 접혀 있는 메모들 (공유 동그라미로 모임)
         self._circle = None
+        self.timer_state = None  # Widget이 연결: 타이머 접힘 여부
+        self.show_timer = None   # Widget이 연결: 타이머 복원
 
     def apply_layer(self, layer):
         self.layer = layer
@@ -385,8 +417,7 @@ class NoteManager:
     def _sync_circle(self):
         if self.collapsed:
             if self._circle is None:
-                self._circle = CollapseCircle(self.root, "📝", NOTE_BG, NOTE_BORDER,
-                                              self._circle_menu,
+                self._circle = CollapseCircle(self.root, "memo", self._circle_menu,
                                               badge=len(self.collapsed))
                 self._circle.wm_attributes("-topmost", self.layer != "bottom")
             else:
@@ -401,6 +432,10 @@ class NoteManager:
             return
         m = tk.Menu(self.root, tearoff=0, bg="#fffbe0", fg=NOTE_TEXT,
                     activebackground=NOTE_BORDER, bd=0, font=("Segoe UI", 10))
+        # 타이머가 접혀 있으면 여기서도 다시 켤 수 있게 (찾기 쉬우라고)
+        if getattr(self, "timer_state", None) and self.timer_state():
+            m.add_command(label="⏰ 타이머 보이기", command=self.show_timer)
+            m.add_separator()
         m.add_command(label=f"모두 펼치기 ({len(self.collapsed)}개)",
                       command=self.expand_all)
         m.add_separator()
