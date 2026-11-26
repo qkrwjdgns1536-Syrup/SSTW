@@ -8,6 +8,9 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk, messagebox
 
+from collapse import CollapseCircle, CIRCLES
+from memo import NoteManager
+
 try:
     import winsound
 except Exception:  # pragma: no cover - non-Windows
@@ -60,6 +63,7 @@ def default_config():
         "warn_minutes": 5,
         "sound": False,
         "opacity": 0.97,
+        "layer": "top",
         "pos": None,
         "first_run": True,
     }
@@ -256,6 +260,8 @@ class Widget:
         self._line_cache = None
 
         self.buttons = {}
+        self._btn("collapse", "○", self.toggle_collapse, WIDGET_W - 156)
+        self._btn("memo", "📝", self.new_note, WIDGET_W - 124)
         self._btn("settings", "⚙", self.open_settings, WIDGET_W - 92)
         self._btn("full", "⛶", self.open_fullscreen, WIDGET_W - 60)
         self._btn("close", "✕", self.quit_app, WIDGET_W - 28)
@@ -269,12 +275,23 @@ class Widget:
             self.canvas.tag_bind(item, "<ButtonRelease-1>", self._drag_end)
         self.canvas.tag_bind(self.rect, "<Button-3>", self._menu)
 
+        # 상단바 더블클릭 -> 동그라미로 축소
+        self.canvas.tag_bind(self.rect, "<Double-Button-1>", self._dbl)
+        for item in (self.title, self.state_text, self.big):
+            self.canvas.tag_bind(item, "<Double-Button-1>", self._dbl)
+
         self._restore_pos()
 
         self.fullscreen = None
         self.settings = None
+        self._circle = None
         self._last_warn = False
         self._last_state_key = None
+
+        # 포스트잇 메모 (자동 저장 · 시작 시 복원)
+        self.notes = NoteManager(self.root, os.path.join(CONFIG_DIR, "notes.json"))
+        self.notes.restore()
+        self.apply_layer()
 
     # -- 캔버스 유틸 -------------------------------------------------------
     def _rounded_rect(self, x1, y1, x2, y2, r, **kw):
@@ -320,6 +337,8 @@ class Widget:
         menu = tk.Menu(self.root, tearoff=0, bg="#2a2d38", fg=C_TEXT,
                        activebackground=C_ACCENT, activeforeground="#20222c",
                        bd=0, font=("Segoe UI", 10))
+        menu.add_command(label="메모 추가", command=self.new_note)
+        menu.add_command(label="닫은 메모 열기", command=self.notes.open_closed)
         menu.add_command(label="시간표 수정", command=self.open_settings)
         menu.add_command(label="전체 화면", command=self.open_fullscreen)
         menu.add_checkbutton(label="알림음",
@@ -334,6 +353,50 @@ class Widget:
         save_config(self.cfg)
 
     # -- 창 열기 -----------------------------------------------------------
+    def new_note(self):
+        self.notes.new_note()
+
+    # -- 동그라미로 축소 / 복원 -------------------------------------------
+    def _dbl(self, e):
+        if e.y <= 36:               # 상단바 영역만 더블클릭 반응
+            self.toggle_collapse()
+
+    def toggle_collapse(self):
+        if self._circle is not None:
+            self.restore()
+        else:
+            self.collapse()
+
+    def collapse(self):
+        self.root.withdraw()
+        self._circle = CollapseCircle(self.root, "⏰", C_BG, "#4a4f61", self.restore)
+        self.apply_layer()
+
+    def restore(self):
+        if self._circle is not None:
+            self._circle.destroy()
+            self._circle = None
+        self.root.deiconify()
+        self.root.lift()
+
+    # -- 창 표시 방식 (항상 맨 위 / 항상 맨 아래) --------------------------
+    def apply_layer(self):
+        top = self.cfg.get("layer", "top") != "bottom"
+        self.root.wm_attributes("-topmost", top)
+        self.notes.apply_layer("top" if top else "bottom")
+        for c in CIRCLES:
+            try:
+                c.wm_attributes("-topmost", top)
+            except tk.TclError:
+                pass
+
+    def _lower_all(self):
+        for win in [self.root] + list(self.notes.windows) + list(CIRCLES):
+            try:
+                win.lower()
+            except tk.TclError:
+                pass
+
     def open_settings(self):
         if self.settings is not None and self.settings.winfo_exists():
             self.settings.lift()
@@ -393,6 +456,12 @@ class Widget:
 
         if self.fullscreen is not None and self.fullscreen.winfo_exists():
             self.fullscreen.update(st)
+
+        # 항상 맨 아래 모드: 주기적으로 z-순서 맨 아래로 유지
+        if self.cfg.get("layer", "top") == "bottom":
+            self._lower_cnt = getattr(self, "_lower_cnt", 0) + 1
+            if self._lower_cnt % 4 == 0:
+                self._lower_all()
 
         self.root.after(250, self.tick)
 
@@ -701,6 +770,15 @@ class SettingsWindow(tk.Toplevel):
                          variable=self.alpha_var, length=360)
         scale.pack(anchor="w", padx=14)
 
+        tk.Label(f, text="창 표시 방식", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
+        layer_row = tk.Frame(f)
+        layer_row.pack(anchor="w", padx=14)
+        self.layer_var = tk.StringVar(value=self.widget.cfg.get("layer", "top"))
+        tk.Radiobutton(layer_row, text="항상 가장 맨 위", variable=self.layer_var,
+                       value="top", font=("Segoe UI", 10)).pack(side="left")
+        tk.Radiobutton(layer_row, text="항상 가장 맨 아래", variable=self.layer_var,
+                       value="bottom", font=("Segoe UI", 10)).pack(side="left", padx=12)
+
         tk.Label(f, text="위젯을 끌어서 바탕화면 원하는 위치에 놓을 수 있어요.\n"
                          "오른쪽 클릭 메뉴에서 빠르게 설정할 수 있어요.",
                  font=("Segoe UI", 9), fg="#8a8f9e", justify="left").pack(anchor="w", padx=14, pady=16)
@@ -736,9 +814,11 @@ class SettingsWindow(tk.Toplevel):
         self.widget.cfg["sound"] = bool(self.sound_var.get())
         self.widget.cfg["days"] = days
         self.widget.cfg["opacity"] = alpha
+        self.widget.cfg["layer"] = self.layer_var.get()
         self.widget.cfg["first_run"] = False
         save_config(self.widget.cfg)
         self.widget.root.wm_attributes("-alpha", alpha)
+        self.widget.apply_layer()
         self.destroy()
 
 
