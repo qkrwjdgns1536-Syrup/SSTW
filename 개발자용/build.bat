@@ -35,7 +35,7 @@ if not exist "%ISCC%" (
 if errorlevel 1 goto :fail
 
 echo.
-echo 완료: installer\시간표타이머-위젯-설치.exe
+echo 완료: 상위 폴더(저장소 루트)\시간표타이머-위젯-설치.exe
 exit /b 0
 
 :fail
