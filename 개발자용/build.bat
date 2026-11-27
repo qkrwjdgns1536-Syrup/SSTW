@@ -18,7 +18,7 @@ echo [3/4] exe 빌드...
 python -m PyInstaller --noconfirm --onefile --windowed ^
     --icon "%~dp0assets\icon.ico" ^
     --add-data "%~dp0assets\icon.ico;assets" ^
-    --hidden-import memo --hidden-import collapse ^
+    --hidden-import memo --hidden-import collapse --hidden-import resize --hidden-import updater --hidden-import ime_fix ^
     --name ScheduleTimerWidget ^
     --distpath dist --workpath build --specpath build ^
     app\schedule_timer.py

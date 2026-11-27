@@ -1,0 +1,136 @@
+# -*- coding: utf-8 -*-
+"""창 조작 도우미 — 상하좌우 크기 조절 + z-순서 강제.
+
+- Resizer: 창 가장자리(변/모서리)를 잡아끌어 크기를 조절 (인터넷 창처럼)
+  드래그 중에는 bind_all 로 입력을 캡처해서 포인터가 영역을 벗어나도 계속 조절됨
+- force_bottom: 고정 해제된 창을 항상 맨 아래로 (Win32 SetWindowPos)
+"""
+import ctypes
+import tkinter as tk
+from ctypes import wintypes
+
+# Win32 시그니처 정확히 지정 (64비트에서 HWND 잘림 방지)
+try:
+    _u = ctypes.windll.user32
+    _u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+    _u.SetWindowPos.restype = wintypes.BOOL
+except Exception:
+    pass
+
+EDGE = 9
+
+CURSORS = {
+    "n": "sb_v_double_arrow",
+    "s": "sb_v_double_arrow",
+    "e": "sb_h_double_arrow",
+    "w": "sb_h_double_arrow",
+    "ne": "size_ne_sw",
+    "nw": "size_nw_se",
+    "se": "size_nw_se",
+    "sw": "size_ne_sw",
+}
+
+
+def force_bottom(win):
+    """창을 z-순서 맨 아래로 내린다 (topmost 해제 상태에서만 의미 있음)."""
+    try:
+        hwnd = int(win.wm_frame(), 16)
+    except Exception:
+        try:
+            hwnd = win.winfo_id()
+        except Exception:
+            return
+    try:
+        # HWND_BOTTOM=1, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE=0x13
+        ctypes.windll.user32.SetWindowPos(
+            wintypes.HWND(hwnd), wintypes.HWND(1), 0, 0, 0, 0, 0x0013)
+    except Exception:
+        pass
+
+
+def key_down(vk):
+    """키가 눌려 있는지 (가상 키 코드)."""
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000)
+    except Exception:
+        return False
+
+
+class Resizer:
+    def __init__(self, win, on_end=None, min_w=120, min_h=80, max_w=4000, max_h=3000):
+        self.win = win
+        self.on_end = on_end
+        self.min_w, self.min_h = min_w, min_h
+        self.max_w, self.max_h = max_w, max_h
+        self.active = False
+        self._zone = None
+        self._sx = self._sy = 0
+        self._sw = self._sh = 0
+        self._gx = self._gy = 0
+        # 모든 창의 리사이저가 공유하지만, 활성 상태인 것만 반응
+        win.bind_all("<B1-Motion>", self._motion, add="+")
+        win.bind_all("<ButtonRelease-1>", self._release, add="+")
+
+    def start(self, zone, event):
+        self._zone = zone
+        self._sx, self._sy = event.x_root, event.y_root
+        self._sw, self._sh = self.win.winfo_width(), self.win.winfo_height()
+        self._gx, self._gy = self.win.winfo_rootx(), self.win.winfo_rooty()
+        self.active = True
+
+    def _motion(self, e):
+        if not self.active:
+            return
+        try:
+            dx, dy = e.x_root - self._sx, e.y_root - self._sy
+            z = self._zone
+            w, h = self._sw, self._sh
+            x, y = self._gx, self._gy
+            if "e" in z:
+                w = self._sw + dx
+            if "s" in z:
+                h = self._sh + dy
+            if "w" in z:
+                w = self._sw - dx
+            if "n" in z:
+                h = self._sh - dy
+            w = max(self.min_w, min(self.max_w, w))
+            h = max(self.min_h, min(self.max_h, h))
+            if "w" in z:
+                x = self._gx + self._sw - w
+            if "n" in z:
+                y = self._gy + self._sh - h
+            self.win.geometry(f"{int(w)}x{int(h)}+{int(x)}+{int(y)}")
+        except tk.TclError:
+            self.active = False
+
+    def _release(self, _e):
+        if not self.active:
+            return
+        self.active = False
+        if self.on_end is not None:
+            try:
+                self.on_end(self.win.winfo_width(), self.win.winfo_height())
+            except tk.TclError:
+                pass
+
+
+def add_note_strips(win, resizer, bg):
+    """창 가장자리에 크기 조절용 히트 프레임 8개를 얹는다 (배경색과 같아 안 보임)."""
+    e = EDGE
+
+    def strip(zone, **pl):
+        f = tk.Frame(win, bg=bg, cursor=CURSORS[zone])
+        f.place(**pl)
+        f.bind("<Button-1>", lambda ev, z=zone: resizer.start(z, ev))
+        return f
+
+    strip("n", relx=0, rely=0, relwidth=1, height=e)
+    strip("s", relx=0, rely=1, relwidth=1, height=e, y=-e)
+    strip("w", relx=0, rely=0, relheight=1, width=e)
+    strip("e", relx=1, rely=0, relheight=1, width=e, x=-e)
+    strip("nw", relx=0, rely=0, width=e, height=e)
+    strip("ne", relx=1, rely=0, width=e, height=e, x=-e)
+    strip("sw", relx=0, rely=1, width=e, height=e, y=-e)
+    strip("se", relx=1, rely=1, width=e, height=e, x=-e, y=-e)

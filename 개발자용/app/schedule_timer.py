@@ -4,13 +4,17 @@ import json
 import os
 import re
 import sys
+import tempfile
+import threading
 import tkinter as tk
 import tkinter.font as tkfont
 from datetime import datetime
 from tkinter import ttk, messagebox, simpledialog
 
+import updater
 from collapse import CollapseCircle, CIRCLES
 from memo import NoteManager
+from resize import Resizer, force_bottom, CURSORS, key_down
 
 try:
     import winsound
@@ -36,6 +40,9 @@ C_TEXT_WARN = "#fff3d6"
 C_TEXT_URGENT = "#ffd9dd"
 
 WIDGET_W, WIDGET_H = 336, 182
+MIN_W, MIN_H = 260, 150
+MAX_W, MAX_H = 820, 560
+APP_VERSION = "1.7.0"
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
@@ -77,7 +84,10 @@ def default_config():
         "warn_minutes": 5,
         "sound": False,
         "opacity": 0.97,
-        "layer": "top",
+        "widget_pinned": True,
+        "size": [WIDGET_W, WIDGET_H],
+        "update_auto": True,
+        "update_token": "",
         "pos": None,
         "first_run": True,
     }
@@ -97,13 +107,21 @@ def load_config():
     cfg.pop("days", None)
     if not cfg.get("groups"):
         cfg["groups"] = default_groups()
+    # 구버전 "layer" 설정 -> 고정(📌) 설정으로 변환
+    if "widget_pinned" not in cfg:
+        cfg["widget_pinned"] = cfg.get("layer", "top") != "bottom"
+    cfg.pop("layer", None)
     return cfg
 
 
 def save_config(cfg):
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, CONFIG_PATH)
 
 
 def hm_to_min(s):
@@ -128,6 +146,11 @@ def fmt_countdown(sec):
     if h:
         return f"{h}:{m:02d}:{s:02d}"
     return f"{m:02d}:{s:02d}"
+
+
+def fmt_date(dt):
+    """예: 2026년 11월 27일 (금)"""
+    return f"{dt.year}년 {dt.month}월 {dt.day}일 ({DAYS_KR[dt.weekday()]})"
 
 
 def sorted_blocks(blocks):
@@ -264,6 +287,49 @@ def parse_pasted(text):
 
 
 # ---------------------------------------------------------------------------
+# 자동 업데이트
+# ---------------------------------------------------------------------------
+
+def run_update_check(root, cfg, status_cb=None):
+    """백그라운드에서 새 버전을 확인하고, 있으면 내려받아 교체·재시작한다."""
+    def work():
+        def say(msg):
+            if status_cb and msg:
+                root.after(0, lambda m=msg: status_cb(m))
+        try:
+            rel = updater.latest_release(cfg.get("update_token") or None)
+            if not rel:
+                say("업데이트 서버에 연결할 수 없어요")
+                return
+            if updater.version_tuple(rel["version"]) <= updater.version_tuple(APP_VERSION):
+                say(f"최신 버전이에요 (v{APP_VERSION})")
+                return
+            if cfg.get("updated_to") == rel["version"]:
+                say(f"v{rel['version']} 업데이트 완료 — 재시작하면 적용돼요")
+                return
+            say(f"새 버전 v{rel['version']} 다운로드 중...")
+            dest = os.path.join(tempfile.gettempdir(), "ScheduleTimerWidget-update")
+            path = updater.download_asset(rel["tag"], dest, cfg.get("update_token") or None)
+            if not path:
+                say("다운로드에 실패했어요")
+                return
+            cfg["updated_to"] = rel["version"]
+            save_config(cfg)
+
+            def apply():
+                say(f"v{rel['version']} 적용 — 재시작해요")
+                if updater.apply_update(path):
+                    root.after(800, os._exit, 0)
+                else:
+                    say("업데이트 적용에 실패했어요")
+            root.after(0, apply)
+        except Exception as ex:
+            say(f"업데이트 확인 실패: {ex}")
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+# ---------------------------------------------------------------------------
 # 위젯 UI
 # ---------------------------------------------------------------------------
 
@@ -271,58 +337,73 @@ class Widget:
     def __init__(self, root, cfg):
         self.root = root
         self.cfg = cfg
+        try:
+            w0, h0 = cfg.get("size", [WIDGET_W, WIDGET_H])
+            self.w = max(MIN_W, min(int(w0), MAX_W))
+            self.h = max(MIN_H, min(int(h0), MAX_H))
+        except Exception:
+            self.w, self.h = WIDGET_W, WIDGET_H
         root.overrideredirect(True)
-        root.wm_attributes("-topmost", True)
         root.wm_attributes("-transparentcolor", KEY_COLOR)
         root.wm_attributes("-alpha", float(cfg.get("opacity", 0.97)))
         root.configure(bg=KEY_COLOR)
 
-        self.canvas = tk.Canvas(root, width=WIDGET_W, height=WIDGET_H,
+        self.canvas = tk.Canvas(root, width=self.w, height=self.h,
                                 bg=KEY_COLOR, highlightthickness=0, bd=0)
         self.canvas.pack()
 
         r = 18
-        self.rect = self._rounded_rect(1, 1, WIDGET_W - 2, WIDGET_H - 2, r, fill=C_BG, outline="#3a3e4d", width=1)
+        self.rect = self._rounded_rect(1, 1, self.w - 2, self.h - 2, r, fill=C_BG, outline="#3a3e4d", width=1)
 
-        self.title = self.canvas.create_text(20, 24, text="⏰ 시간표 타이머", anchor="w",
+        self.pin_btn = self.canvas.create_text(22, 24, text="📌",
+                                               font=("Segoe UI", 10), activefill=C_TEXT)
+        self.title = self.canvas.create_text(44, 24, text="⏰ 시간표 타이머", anchor="w",
                                              fill=C_MUTED, font=("Segoe UI", 10, "bold"))
         self.state_text = self.canvas.create_text(20, 52, text="", anchor="w",
                                                   fill=C_TEXT, font=("Segoe UI", 13, "bold"))
+        self.big_font = tkfont.Font(family="Segoe UI", size=38, weight="bold")
         self.big = self.canvas.create_text(20, 98, text="--:--", anchor="w",
-                                           fill=C_ACCENT, font=("Segoe UI", 38, "bold"))
-        self.pbar_bg = self.canvas.create_rectangle(20, 132, WIDGET_W - 20, 138, fill="#3a3e4d", outline="")
-        self.pbar = self.canvas.create_rectangle(20, 132, 20, 138, fill=C_ACCENT, outline="")
+                                           fill=C_ACCENT, font=self.big_font)
+        self.pbar_bg = self.canvas.create_rectangle(20, self.h - 50, self.w - 20, self.h - 44, fill="#3a3e4d", outline="")
+        self.pbar = self.canvas.create_rectangle(20, self.h - 50, 20, self.h - 44, fill=C_ACCENT, outline="")
         self.line_font = tkfont.Font(family="Segoe UI", size=9)
         self._line_items = []
         self._line_cache = None
 
         self.buttons = {}
-        self._btn("collapse", "○", self.toggle_collapse, WIDGET_W - 156)
-        self._btn("memo", "📝", self.new_note, WIDGET_W - 124)
-        self._btn("settings", "⚙", self.open_settings, WIDGET_W - 92)
-        self._btn("full", "⛶", self.open_fullscreen, WIDGET_W - 60)
-        self._btn("close", "✕", self.quit_app, WIDGET_W - 28)
+        self._btn("collapse", "○", self.toggle_collapse, self.w - 156)
+        self._btn("memo", "📝", self.new_note, self.w - 124)
+        self._btn("settings", "⚙", self.open_settings, self.w - 92)
+        self._btn("full", "⛶", self.open_fullscreen, self.w - 60)
+        self._btn("close", "✕", self.quit_app, self.w - 28)
 
-        self.canvas.tag_bind(self.rect, "<Button-1>", self._drag_start)
-        self.canvas.tag_bind(self.rect, "<B1-Motion>", self._drag_move)
-        self.canvas.tag_bind(self.rect, "<ButtonRelease-1>", self._drag_end)
-        for item in (self.title, self.state_text, self.big):
-            self.canvas.tag_bind(item, "<Button-1>", self._drag_start)
-            self.canvas.tag_bind(item, "<B1-Motion>", self._drag_move)
-            self.canvas.tag_bind(item, "<ButtonRelease-1>", self._drag_end)
-        self.canvas.tag_bind(self.rect, "<Button-3>", self._menu)
-
-        # 상단바 더블클릭 -> 동그라미로 축소
-        self.canvas.tag_bind(self.rect, "<Double-Button-1>", self._dbl)
-        for item in (self.title, self.state_text, self.big):
-            self.canvas.tag_bind(item, "<Double-Button-1>", self._dbl)
+        # 포인터: 잡아끌기(이동) / 가장자리(크기 조절) / 더블클릭(축소) / 우클릭(메뉴)
+        self._resizer = Resizer(root, on_end=self._size_changed,
+                                min_w=MIN_W, min_h=MIN_H, max_w=MAX_W, max_h=MAX_H)
+        self._dx = self._dy = 0
+        self._moved = False
+        self._hotkey_latched = False
+        self.canvas.bind("<Button-1>", self._press)
+        self.canvas.bind("<B1-Motion>", self._press_move)
+        self.canvas.bind("<ButtonRelease-1>", self._release)
+        self.canvas.bind("<Motion>", self._hover)
+        self.canvas.bind("<Button-3>", self._menu)
+        self.canvas.bind("<Double-Button-1>", self._dbl)
+        self.canvas.tag_bind(self.pin_btn, "<Button-1>", lambda e: self.toggle_pin())
+        root.bind("<Configure>", self._on_configure, add="+")
 
         self._restore_pos()
+        self._layout()
 
         self.fullscreen = None
         self.settings = None
         self._circle = None
         self._last_warn = False
+        # 전력 절약용 그림 캐시 (변경된 것만 다시 그림)
+        self._last_bg = None
+        self._last_state = None
+        self._last_big = None
+        self._last_pbar = None
         self._last_state_key = None
 
         # 포스트잇 메모 (자동 저장 · 시작 시 복원)
@@ -330,7 +411,7 @@ class Widget:
         self.notes.timer_state = lambda: self._circle is not None
         self.notes.show_timer = self.restore
         self.notes.restore()
-        self.apply_layer()
+        self.apply_pin()
 
     # -- 캔버스 유틸 -------------------------------------------------------
     def _rounded_rect(self, x1, y1, x2, y2, r, **kw):
@@ -347,18 +428,88 @@ class Widget:
         self.canvas.tag_bind(t, "<Leave>", lambda e, i=t: self.canvas.itemconfig(i, fill=C_MUTED))
         self.buttons[key] = t
 
-    # -- 창 이동 -----------------------------------------------------------
-    def _drag_start(self, e):
-        self._dx, self._dy = e.x, e.y
+    # -- 포인터(이동/크기 조절/고정) -------------------------------------
+    def _zone_at(self, x, y):
+        e = 9   # 가장자리 잡는 폭
+        if x < 0 or y < 0 or x > self.w or y > self.h:
+            return None
+        z = ""
+        if y < e:
+            z += "n"
+        elif y > self.h - e:
+            z += "s"
+        if x < e:
+            z += "w"
+        elif x > self.w - e:
+            z += "e"
+        return z or None
 
-    def _drag_move(self, e):
-        x = e.x_root - self._dx
-        y = e.y_root - self._dy
-        self.root.geometry(f"+{x}+{y}")
+    def _press(self, e):
+        zone = self._zone_at(e.x, e.y)
+        if zone:
+            self._resizer.start(zone, e)
+            return
+        self._dx, self._dy = e.x_root - self.root.winfo_x(), e.y_root - self.root.winfo_y()
+        self._moved = False
 
-    def _drag_end(self, e):
-        self.cfg["pos"] = [e.x_root - self._dx, e.y_root - self._dy]
+    def _press_move(self, e):
+        if self._resizer.active:
+            return
+        self._moved = True
+        self.root.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    def _release(self, e):
+        if self._resizer.active:
+            return
+        if self._moved:
+            self.cfg["pos"] = [e.x_root - self._dx, e.y_root - self._dy]
+            save_config(self.cfg)
+        self._moved = False
+
+    def _hover(self, e):
+        zone = self._zone_at(e.x, e.y)
+        self.canvas.config(cursor=CURSORS.get(zone, ""))
+
+    def _size_changed(self, w, h):
+        self.cfg["size"] = [int(w), int(h)]
         save_config(self.cfg)
+
+    def _on_configure(self, e):
+        if e.widget is not self.root or (e.width, e.height) == (self.w, self.h):
+            return
+        self.w, self.h = e.width, e.height
+        self._layout()
+
+    def _layout(self):
+        """창 크기에 맞춰 요소 배치·글꼴을 다시 잡는다."""
+        w, h = self.w, self.h
+        self.canvas.config(width=w, height=h)
+        self.canvas.delete(self.rect)
+        self.rect = self._rounded_rect(1, 1, w - 2, h - 2, 18,
+                                      fill=C_BG, outline="#3a3e4d", width=1)
+        self.canvas.tag_lower(self.rect)   # 배경은 항상 맨 아래로 (다시 그려도 글씨를 덮지 않게)
+        self.canvas.coords(self.pin_btn, 22, 24)
+        max_px = max(40, w - 44 - 168)
+        t = "⏰ 시간표 타이머"
+        f = tkfont.Font(family="Segoe UI", size=10, weight="bold")
+        if f.measure(t) > max_px:
+            while t and f.measure(t + "…") > max_px:
+                t = t[:-1]
+            t += "…"
+        self.canvas.itemconfig(self.title, text=t)
+        self.canvas.coords(self.title, 44, 24)
+        self.canvas.coords(self.state_text, 20, 52)
+        self.big_font.configure(size=max(28, min(100, int(h * 0.30))))
+        self.canvas.coords(self.big, 20, int(h * 0.54))
+        self.canvas.coords(self.pbar_bg, 20, h - 50, w - 20, h - 44)
+        self.line_font.configure(size=max(8, min(14, int(h / 20))))
+        for key, x in (("collapse", w - 156), ("memo", w - 124), ("settings", w - 92),
+                       ("full", w - 60), ("close", w - 28)):
+            self.canvas.coords(self.buttons[key], x, 24)
+        self._line_cache = None
+        for i in self._line_items:
+            self.canvas.delete(i)
+        self._line_items = []
 
     def _restore_pos(self):
         pos = self.cfg.get("pos")
@@ -366,16 +517,18 @@ class Widget:
         if pos and isinstance(pos, list) and len(pos) == 2:
             x, y = int(pos[0]), int(pos[1])
         else:
-            x, y = sw - WIDGET_W - 40, 80
-        x = max(0, min(x, sw - WIDGET_W))
-        y = max(0, min(y, sh - WIDGET_H))
-        self.root.geometry(f"{WIDGET_W}x{WIDGET_H}+{x}+{y}")
+            x, y = sw - self.w - 40, 80
+        x = max(0, min(x, sw - self.w))
+        y = max(0, min(y, sh - self.h))
+        self.root.geometry(f"{self.w}x{self.h}+{x}+{y}")
 
     # -- 우클릭 메뉴 -------------------------------------------------------
     def _menu(self, e):
         menu = tk.Menu(self.root, tearoff=0, bg="#2a2d38", fg=C_TEXT,
                        activebackground=C_ACCENT, activeforeground="#20222c",
                        bd=0, font=("Segoe UI", 10))
+        menu.add_command(label="고정 해제 (항상 아래)" if self.cfg.get("widget_pinned", True) else "고정 (항상 위)",
+                         command=self.toggle_pin)
         menu.add_command(label="메모 추가", command=self.new_note)
         menu.add_command(label="닫은 메모 열기", command=self.notes.open_closed)
         menu.add_command(label="시간표 수정", command=self.open_settings)
@@ -408,32 +561,50 @@ class Widget:
 
     def collapse(self):
         self.root.withdraw()
-        self._circle = CollapseCircle(self.root, "timer", self.restore)
-        self.apply_layer()
+        self._circle = CollapseCircle(self.root, "timer", self.restore,
+                                      target=(self.root.winfo_x(), self.root.winfo_y()),
+                                      pinned=self.cfg.get("widget_pinned", True))
+        self.apply_pin()
 
     def restore(self):
         if self._circle is not None:
             self._circle.destroy()
             self._circle = None
         self.root.deiconify()
+        self.apply_pin()
         self.root.lift()
 
-    # -- 창 표시 방식 (항상 맨 위 / 항상 맨 아래) --------------------------
-    def apply_layer(self):
-        top = self.cfg.get("layer", "top") != "bottom"
-        self.root.wm_attributes("-topmost", top)
-        self.notes.apply_layer("top" if top else "bottom")
-        for c in CIRCLES:
-            try:
-                c.wm_attributes("-topmost", top)
-            except tk.TclError:
-                pass
+    # -- 고정(📌) / 창 표시 방식 -----------------------------------------
+    def toggle_pin(self):
+        self.cfg["widget_pinned"] = not self.cfg.get("widget_pinned", True)
+        save_config(self.cfg)
+        self.apply_pin()
 
-    def _lower_all(self):
-        for win in [self.root] + list(self.notes.windows) + list(CIRCLES):
+    def apply_pin(self):
+        pinned = self.cfg.get("widget_pinned", True)
+        try:
+            self.canvas.itemconfig(self.pin_btn, text="📌" if pinned else "📍")
+            self.root.wm_attributes("-topmost", pinned)
+        except tk.TclError:
+            pass
+        if pinned:
+            self.root.lift()
+        self.notes.apply_pins()
+        if self._circle is not None:
+            self._circle.set_pinned(pinned)
+
+    def _enforce_z(self):
+        """고정 해제 창은 항상 맨 아래로 (Win32 로 강제 — Tk 만으로는 안 되는 환경 보완)."""
+        if not self.cfg.get("widget_pinned", True):
+            force_bottom(self.root)
+        for win in list(self.notes.windows):
+            if not win.pinned:
+                force_bottom(win)
+        for c in list(CIRCLES):
             try:
-                win.lower()
-            except tk.TclError:
+                if not c.pinned:
+                    force_bottom(c)
+            except Exception:
                 pass
 
     def open_settings(self):
@@ -449,6 +620,7 @@ class Widget:
         self.fullscreen = Fullscreen(self.root, self)
 
     def quit_app(self):
+        self.notes.save_all()
         self.root.destroy()
 
     # -- 업데이트 ---------------------------------------------------------
@@ -472,17 +644,30 @@ class Widget:
                 bg = C_BG_URGENT
             elif warn:
                 bg = C_BG_WARN
-        self.canvas.itemconfig(self.rect, fill=bg)
+        if bg != self._last_bg:          # 전력 절약: 변하지 않으면 다시 그리지 않음
+            self._last_bg = bg
+            self.canvas.itemconfig(self.rect, fill=bg)
 
         # 알림음 (상태 전환 시 1회)
         if (warn or urgent) and not self._last_warn and self.cfg.get("sound"):
             self._beep(660, 160)
         self._last_warn = warn or urgent
 
-        self.canvas.itemconfig(self.state_text, text=st["title"])
-        self.canvas.itemconfig(self.big,
-                               text=fmt_countdown(st["countdown"]) if st["countdown"] is not None else "--:--",
-                               fill="#ffffff" if (warn or urgent) else C_ACCENT)
+        if st["countdown"] is not None:
+            state_str, state_font = st["title"], ("Segoe UI", 13, "bold")
+            big_str = fmt_countdown(st["countdown"])
+            big_fill = "#ffffff" if (warn or urgent) else C_ACCENT
+        else:
+            # 일정이 끝나면: 날짜(작게) + 현재 시각 시:분:초(크게)
+            state_str, state_font = fmt_date(now), ("Segoe UI", 11, "bold")
+            big_str = now.strftime("%H:%M:%S")
+            big_fill = C_ACCENT
+        if (state_str, state_font) != self._last_state:
+            self._last_state = (state_str, state_font)
+            self.canvas.itemconfig(self.state_text, text=state_str, font=state_font)
+        if (big_str, big_fill) != self._last_big:
+            self._last_big = (big_str, big_fill)
+            self.canvas.itemconfig(self.big, text=big_str, fill=big_fill)
         mode = "urgent" if urgent else ("warn" if warn else "normal")
         cache_key = (tuple(st["spans"]), mode)
         if cache_key != self._line_cache:
@@ -491,20 +676,31 @@ class Widget:
 
         if st["progress"] is not None:
             p = max(0.0, min(1.0, st["progress"]))
-            self.canvas.coords(self.pbar, 20, 132, 20 + (WIDGET_W - 40) * p, 138)
+            pbar = (20, self.h - 50, 20 + (self.w - 40) * p, self.h - 44)
         else:
-            self.canvas.coords(self.pbar, 20, 132, 20, 132)
+            pbar = (20, self.h - 50, 20, self.h - 50)
+        if pbar != self._last_pbar:
+            self._last_pbar = pbar
+            self.canvas.coords(self.pbar, *pbar)
 
         if self.fullscreen is not None and self.fullscreen.winfo_exists():
             self.fullscreen.update(st)
 
-        # 항상 맨 아래 모드: 주기적으로 z-순서 맨 아래로 유지
-        if self.cfg.get("layer", "top") == "bottom":
-            self._lower_cnt = getattr(self, "_lower_cnt", 0) + 1
-            if self._lower_cnt % 4 == 0:
-                self._lower_all()
+        # 고정 해제 창은 항상 맨 아래에 유지 (4초마다 강제 — 자주 하면 전력 낭비)
+        self._lower_cnt = getattr(self, "_lower_cnt", 0) + 1
+        if self._lower_cnt % 4 == 0:
+            self._enforce_z()
 
-        self.root.after(250, self.tick)
+        # Ctrl+Alt+P: 위젯 고정/해제 (다른 창에 완전히 가려도 되살아나는 길)
+        if key_down(0x11) and key_down(0x12) and key_down(0x50):
+            if not self._hotkey_latched:
+                self._hotkey_latched = True
+                self.toggle_pin()
+        else:
+            self._hotkey_latched = False
+
+        # 전력 절약: 평소 1초마다 갱신, 동그라미로 접혀 있으면 4초마다
+        self.root.after(4000 if self._circle is not None else 1000, self.tick)
 
     def _render_line(self, spans, mode):
         """줄글 + 시각 강조색으로 하단 줄 렌더링."""
@@ -516,7 +712,7 @@ class Widget:
         x = 20
         for text, kind in spans:
             col = time_col if kind == "time" else text_col
-            item = self.canvas.create_text(x, 156, text=text, anchor="w",
+            item = self.canvas.create_text(x, self.h - 26, text=text, anchor="w",
                                            fill=col, font=self.line_font)
             self._line_items.append(item)
             x += self.line_font.measure(text)
@@ -564,8 +760,13 @@ class Fullscreen(tk.Toplevel):
         self.focus_force()
 
     def update(self, st):  # noqa: A003 - tk 시그니처와 충돌 피하기 위한 이름 유지
-        self.title_lbl.config(text=st["title"])
-        self.big_lbl.config(text=fmt_countdown(st["countdown"]) if st["countdown"] is not None else "--:--")
+        if st["countdown"] is not None:
+            self.title_lbl.config(text=st["title"], font=("Segoe UI", 24, "bold"))
+            self.big_lbl.config(text=fmt_countdown(st["countdown"]))
+        else:
+            now = datetime.now()
+            self.title_lbl.config(text=fmt_date(now), font=("Segoe UI", 20, "bold"))
+            self.big_lbl.config(text=now.strftime("%H:%M:%S"))
         bg, mode = "#12131a", "normal"
         if st["state"] == "in" and st["countdown"] is not None:
             if st["countdown"] <= 60:
@@ -901,18 +1102,38 @@ class SettingsWindow(tk.Toplevel):
                          variable=self.alpha_var, length=360)
         scale.pack(anchor="w", padx=14)
 
-        tk.Label(f, text="창 표시 방식", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
-        layer_row = tk.Frame(f)
-        layer_row.pack(anchor="w", padx=14)
-        self.layer_var = tk.StringVar(value=self.widget.cfg.get("layer", "top"))
-        tk.Radiobutton(layer_row, text="항상 가장 맨 위", variable=self.layer_var,
-                       value="top", font=("Segoe UI", 10)).pack(side="left")
-        tk.Radiobutton(layer_row, text="항상 가장 맨 아래", variable=self.layer_var,
-                       value="bottom", font=("Segoe UI", 10)).pack(side="left", padx=12)
+        tk.Label(f, text="고정(📌) 표시", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
+        tk.Label(f, text="위젯 왼쪽 위 📌 를 누르면 항상 위에 고정되고, 다시 누르면(📍) 항상 맨 아래에 깔려요.\n"
+                         "메모는 상단바의 📌 로 각각 따로 설정할 수 있고, Ctrl+Alt+P 로도 위젯을 고정/해제할 수 있어요.",
+                 font=("Segoe UI", 9), fg="#5a5f6e", justify="left").pack(anchor="w", padx=14)
+
+        tk.Label(f, text="자동 업데이트", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
+        self.update_var = tk.BooleanVar(value=self.widget.cfg.get("update_auto", True))
+        tk.Checkbutton(f, text="새 버전이 나오면 앱이 알아서 업데이트돼요 (재시작 포함)",
+                       variable=self.update_var, font=("Segoe UI", 10)).pack(anchor="w", padx=14)
+        up_row = tk.Frame(f)
+        up_row.pack(anchor="w", padx=14, pady=(6, 2))
+        tk.Button(up_row, text="지금 업데이트 확인", command=self.check_update).pack(side="left")
+        self.update_status = tk.Label(up_row, text=f"현재 버전 v{APP_VERSION}",
+                                      font=("Segoe UI", 9), fg="#5a5f6e")
+        self.update_status.pack(side="left", padx=10)
+        tok_row = tk.Frame(f)
+        tok_row.pack(anchor="w", padx=14, pady=(2, 4))
+        tk.Label(tok_row, text="GitHub 토큰 (선택)", font=("Segoe UI", 9)).pack(side="left")
+        self.token_var = tk.StringVar(value=self.widget.cfg.get("update_token", ""))
+        tk.Entry(tok_row, textvariable=self.token_var, width=28, show="*",
+                 font=("Segoe UI", 9)).pack(side="left", padx=6)
+        tk.Label(f, text="※ gh 로그인된 PC에서는 토큰 없이도 업데이트돼요",
+                 fg="#8a8f9e", font=("Segoe UI", 8)).pack(anchor="w", padx=14)
 
         tk.Label(f, text="위젯을 끌어서 바탕화면 원하는 위치에 놓을 수 있어요.\n"
                          "오른쪽 클릭 메뉴에서 빠르게 설정할 수 있어요.",
                  font=("Segoe UI", 9), fg="#8a8f9e", justify="left").pack(anchor="w", padx=14, pady=16)
+
+    def check_update(self):
+        self.update_status.config(text="업데이트 확인 중...")
+        run_update_check(self.widget.root, self.widget.cfg,
+                         status_cb=lambda s: self.update_status.config(text=s))
 
     # -- 저장 --------------------------------------------------------------
     def save(self):
@@ -942,11 +1163,12 @@ class SettingsWindow(tk.Toplevel):
         self.widget.cfg["sound"] = bool(self.sound_var.get())
         self.widget.cfg["days"] = days
         self.widget.cfg["opacity"] = alpha
-        self.widget.cfg["layer"] = self.layer_var.get()
+        self.widget.cfg["update_auto"] = bool(self.update_var.get())
+        self.widget.cfg["update_token"] = self.token_var.get().strip()
         self.widget.cfg["first_run"] = False
         save_config(self.widget.cfg)
         self.widget.root.wm_attributes("-alpha", alpha)
-        self.widget.apply_layer()
+        self.widget.apply_pin()
         self.destroy()
 
 
@@ -967,6 +1189,15 @@ def main():
 
     if cfg.get("first_run"):
         root.after(400, w.open_settings)
+
+    # 자동 업데이트 (설치본에서만 — 시작 후 10초, 이후 6시간마다)
+    if getattr(sys, "frozen", False):
+        updater.cleanup_old()
+        if cfg.get("update_auto", True):
+            def _sched_update():
+                run_update_check(root, cfg)
+                root.after(6 * 60 * 60 * 1000, _sched_update)
+            root.after(10000, _sched_update)
 
     w.tick()
     root.mainloop()

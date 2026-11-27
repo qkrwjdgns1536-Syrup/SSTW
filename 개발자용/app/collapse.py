@@ -4,7 +4,8 @@
 - 상단바 더블클릭 또는 ○ 버튼으로 접기
 - 동그라미를 클릭하면 원래 창이 다시 펼쳐짐
 - 타이머=앰버색 시계 아이콘, 메모=크림색 메모 아이콘 (그림으로 직접 그려서 항상 표시)
-- 접힌 동그라미들은 화면 오른쪽 아래(작업표시줄 위)에 위로 쌓임
+- 접힌 동그라미들은 원래 창이 마지막에 있던 "모니터"의
+  오른쪽 아래 구석(작업표시줄 위)에 위로 쌓임
 """
 import ctypes
 from ctypes import wintypes
@@ -20,30 +21,44 @@ RING = "#23252e"   # 공통 외곽 링 (계단 현상을 눌러줌)
 CIRCLES = []       # 현재 접혀 있는 동그라미들
 
 
-def _work_area():
-    """작업 영역(작업표시줄 제외) 좌표 — 가려지지 않게 배치하기 위해."""
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+def _monitor_work(x, y):
+    """(x, y) 점이 속한 모니터의 작업 영역(작업표시줄 제외) 튜플."""
     try:
-        rect = wintypes.RECT()
-        ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0)
-        return rect.left, rect.top, rect.right, rect.bottom
+        pt = wintypes.POINT(int(x), int(y))
+        hmon = ctypes.windll.user32.MonitorFromPoint(pt, 2)  # DEFAULTTONEAREST
+        mi = MONITORINFO()
+        mi.cbSize = ctypes.sizeof(MONITORINFO)
+        if not ctypes.windll.user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            raise OSError
+        r = mi.rcWork
+        return (r.left, r.top, r.right, r.bottom)
     except Exception:
-        r = CIRCLES[0].master
-        return 0, 0, r.winfo_screenwidth(), r.winfo_screenheight()
+        u32 = ctypes.windll.user32
+        return (0, 0, u32.GetSystemMetrics(0), u32.GetSystemMetrics(1))
 
 
 def reflow():
-    """동그라미들을 오른쪽 아래 구석(작업표시줄 위)에 위로 쌓이게 배치."""
+    """동그라미들을 각자 속한 모니터의 오른쪽 아래 구석에 쌓이게 배치."""
     if not CIRCLES:
         return
-    _l, _t, right, bottom = _work_area()
-    for i, c in enumerate(reversed(CIRCLES)):
-        x = right - D - MARGIN
-        y = bottom - D - MARGIN - i * (D + GAP)
-        c.geometry(f"+{x}+{y}")
-        c.update_idletasks()
-        if (c.winfo_x(), c.winfo_y()) != (x, y):
-            c.geometry(f"+{x}+{y}")   # 간혹 첫 위치 지정이 무시되는 환경 대비 재시도
-        c.lift()
+    groups = {}
+    for c in CIRCLES:
+        groups.setdefault(tuple(c.work), []).append(c)
+    for work, lst in groups.items():
+        _l, _t, right, bottom = work
+        for i, c in enumerate(reversed(lst)):
+            x = right - D - MARGIN
+            y = bottom - D - MARGIN - i * (D + GAP)
+            c.geometry(f"+{x}+{y}")
+            c.update_idletasks()
+            if (c.winfo_x(), c.winfo_y()) != (x, y):
+                c.geometry(f"+{x}+{y}")   # 간혹 첫 위치 지정이 무시되는 환경 대비 재시도
+            c.lift()
 
 
 # ---------------------------------------------------------------------------
@@ -71,12 +86,18 @@ def _draw_memo_icon(c):
 # ---------------------------------------------------------------------------
 
 class CollapseCircle(tk.Toplevel):
-    def __init__(self, root, kind, on_click, badge=None):
-        """kind: 'timer'(앰버) 또는 'memo'(크림)."""
+    def __init__(self, root, kind, on_click, badge=None, target=None, pinned=True):
+        """kind: 'timer'(앰버) 또는 'memo'(크림).
+
+        target: (x, y) — 이 좌표가 속한 모니터 구석에 동그라미를 띄운다.
+        pinned: True 면 항상 위, False 면 항상 아래.
+        """
         super().__init__(root)
         self.on_click = on_click
+        self.pinned = bool(pinned)
+        self.work = _monitor_work(*(target if target else (0, 0)))
         self.overrideredirect(True)
-        self.wm_attributes("-topmost", True)
+        self.wm_attributes("-topmost", self.pinned)
         self.wm_attributes("-transparentcolor", KEY)
         self.configure(bg=KEY)
         self.geometry(f"{D}x{D}")
@@ -114,6 +135,22 @@ class CollapseCircle(tk.Toplevel):
         else:
             self.canvas.itemconfigure(self._badge_bg, state="hidden")
             self.canvas.itemconfigure(self._badge, state="hidden")
+
+    def set_target(self, x, y):
+        """동그라미를 (x, y) 모니터 구석으로 옮긴다."""
+        work = _monitor_work(x, y)
+        if work != self.work:
+            self.work = work
+            reflow()
+
+    def set_pinned(self, pinned):
+        self.pinned = bool(pinned)
+        try:
+            self.wm_attributes("-topmost", self.pinned)
+            if self.pinned:
+                self.lift()
+        except tk.TclError:
+            pass
 
     def destroy(self):
         if self in CIRCLES:
