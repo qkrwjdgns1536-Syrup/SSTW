@@ -238,7 +238,7 @@ class StickyNote(tk.Toplevel):
 
         # 한글 조합 미리보기: 흰 상자 대신 메모 색상으로 표시
         import ime_fix
-        self._ime_text = ime_fix.install(self.text, NOTE_SEL, NOTE_TEXT, FONT)
+        self._ime_text = ime_fix.install(self.text, NOTE_BG, NOTE_TEXT, FONT)
         self._ime_title = ime_fix.install(self.title_entry, entry_bg, NOTE_TEXT,
                                           ("Malgun Gothic", 9, "bold"))
 

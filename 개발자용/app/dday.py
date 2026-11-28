@@ -20,15 +20,16 @@ DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
                         "ScheduleTimerWidget")
 DATA_PATH = os.path.join(DATA_DIR, "ddays.json")
 
-WIN_BG = "#ffffff"          # 흰색/밝은 배경 기본 테마
-LIST_BG = "#ffffff"
-HEADER_BG = "#eef2fb"
-ACCENT = "#1a73e8"
-TEXT = "#202124"
-MUTE = "#6b7280"
-PAST = "#9aa0a6"
+WIN_BG = "#fdf3a0"          # 메모(포스트잇) 패밀리 색 — 위젯 느낌
+LIST_BG = "#fdf3a0"
+HEADER_BG = "#f7e177"
+BORDER = "#d9c862"
+ACCENT = "#2f6fe0"
+TEXT = "#3a3426"
+MUTE = "#93824d"
+PAST = "#b0a06a"
 TODAY = "#d93025"
-ROW_ALT = "#f6f8fc"
+ROW_ALT = "#fbe98c"
 
 FONT = ("Segoe UI", 10)
 FONT_D = ("Segoe UI", 18, "bold")     # D-42 큰 글씨
@@ -199,6 +200,30 @@ class DDayStore:
 # D-Day 관리 창
 # ---------------------------------------------------------------------------
 
+def _placeholder(entry, text, color):
+    """Entry 자리표시자 — 포커스 전까지 회색 안내문 (입력 방해 없음)."""
+    def _show():
+        if not entry.get():
+            entry.insert(0, text)
+            entry.config(fg=color)
+            entry._ph = True
+    def _hide(_e=None):
+        if getattr(entry, "_ph", False):
+            entry._ph = False
+            entry.delete(0, tk.END)
+            entry.config(fg=TEXT)
+    entry._ph = False
+    entry.bind("<FocusIn>", _hide)
+    entry.bind("<FocusOut>", lambda e: _show())
+    _show()
+
+
+def _get_text(entry):
+    """placeholder 상태면 빈 문자열."""
+    return "" if getattr(entry, "_ph", False) else entry.get()
+
+
+
 class DdayWindow(tk.Toplevel):
     """제목 "D-Day" 의 관리 창.
 
@@ -215,18 +240,34 @@ class DdayWindow(tk.Toplevel):
         self._confirm = confirm if confirm is not None else messagebox.askyesno
         self._rows = []               # (item_id, dday_label) — 날짜 갱신용
 
-        self.title("D-Day")
-        self.configure(bg=WIN_BG)
-        self.geometry("360x460")
+        # 메모처럼: OS 타이틀바 없는 떠 있는 위젯
+        self.overrideredirect(True)
+        self.configure(bg=WIN_BG, highlightbackground=BORDER,
+                       highlightthickness=1)
+        self.pinned = True
+        try:
+            self.attributes("-topmost", True)
+        except Exception:
+            pass
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"360x460+{max(8, sw - 420)}+{max(8, sh // 2 - 260)}")
         self.minsize(MIN_W, MIN_H)
 
-        # -- 헤더 (드래그 이동) -------------------------------------------
-        self.header = tk.Frame(self, bg=HEADER_BG, height=36)
+        # -- 헤더 (📌 고정 / 드래그 이동 / ✕ 닫기) -------------------------
+        self.header = tk.Frame(self, bg=HEADER_BG, height=34)
         self.header.pack(fill="x")
         self.header.pack_propagate(False)
-        head_lbl = tk.Label(self.header, text="D-Day", bg=HEADER_BG,
-                            fg=TEXT, font=FONT_HEAD, padx=10)
+        self.pin_lbl = tk.Label(self.header, text="📌", bg=HEADER_BG, fg=TEXT,
+                                font=("Segoe UI", 12), cursor="hand2", padx=4)
+        self.pin_lbl.pack(side="left", fill="y")
+        self.pin_lbl.bind("<Button-1>", self._toggle_pin)
+        head_lbl = tk.Label(self.header, text="📅 D-Day", bg=HEADER_BG,
+                            fg=TEXT, font=FONT_HEAD, padx=4)
         head_lbl.pack(side="left", fill="y")
+        x_lbl = tk.Label(self.header, text="✕", bg=HEADER_BG, fg=MUTE,
+                         font=("Segoe UI", 12), cursor="hand2", padx=10)
+        x_lbl.pack(side="right", fill="y")
+        x_lbl.bind("<Button-1>", lambda e: self.destroy())
         for w in (self.header, head_lbl):
             w.bind("<Button-1>", self._drag_start)
             w.bind("<B1-Motion>", self._drag_move)
@@ -234,16 +275,27 @@ class DdayWindow(tk.Toplevel):
         # -- 입력 행: 제목 + 날짜 + 추가 ---------------------------------
         top = tk.Frame(self, bg=WIN_BG, padx=8, pady=6)
         top.pack(fill="x")
-        self.ent_title = tk.Entry(top, font=FONT, relief="solid", bd=1)
-        self.ent_title.pack(side="left", fill="x", expand=True, padx=(0, 4))
-        self.ent_date = tk.Entry(top, font=FONT, width=11, relief="solid", bd=1)
-        self.ent_date.pack(side="left", padx=(0, 4))
+        self.ent_title = tk.Entry(top, font=FONT, relief="flat", bd=0,
+                                  bg="#fffde8", fg=TEXT,
+                                  insertbackground=TEXT)
+        self.ent_title.pack(side="left", fill="x", expand=True, padx=(0, 4),
+                            ipady=4)
+        _placeholder(self.ent_title, "이름 (예: 겨울방학식)", MUTE)
+        self.ent_date = tk.Entry(top, font=FONT, width=11, relief="flat", bd=0,
+                                 bg="#fffde8", fg=TEXT, insertbackground=TEXT)
+        self.ent_date.pack(side="left", padx=(0, 4), ipady=4)
+        _placeholder(self.ent_date, "2027-01-07", MUTE)
         self.ent_date.bind("<KeyRelease>", self._auto_hyphen)
         btn_add = tk.Button(top, text="추가", font=FONT, command=self.add_from_input,
                             relief="flat", bg=ACCENT, fg="white",
                             activebackground="#1557b0", activeforeground="white",
                             padx=10)
         btn_add.pack(side="left")
+        try:
+            import ime_fix
+            ime_fix.install(self.ent_title, "#fffde8", TEXT, FONT)
+        except Exception:
+            pass
         self.ent_title.bind("<Return>", lambda e: self.add_from_input())
         self.ent_date.bind("<Return>", lambda e: self.add_from_input())
 
@@ -287,7 +339,7 @@ class DdayWindow(tk.Toplevel):
 
     # -- 날짜 입력 자동 하이픈 ("20270107" → "2027-01-07") ----------------
     def _auto_hyphen(self, _event=None):
-        raw = self.ent_date.get()
+        raw = self.ent_date.get() if not getattr(self.ent_date, "_ph", False) else ""
         digits = "".join(c for c in raw if c.isdigit())[:8]
         out = digits[:4]
         if len(digits) > 4:
@@ -306,7 +358,7 @@ class DdayWindow(tk.Toplevel):
 
     # -- 추가 / 삭제 (즉시 자동 저장) ------------------------------------
     def add_from_input(self):
-        title = self.ent_title.get().strip()
+        title = _get_text(self.ent_title).strip()
         date_str = self._norm_date()
         if not title:
             self._set_status("제목을 입력하세요")
@@ -404,6 +456,16 @@ class DdayWindow(tk.Toplevel):
             lbl.configure(text=dday_text(days), fg=dfill, bg=bg)
 
     # -- 이동 / 크기 조절 / 스크롤 ---------------------------------------
+    def _toggle_pin(self, _e=None):
+        self.pinned = not self.pinned
+        try:
+            self.attributes("-topmost", self.pinned)
+        except Exception:
+            pass
+        self.pin_lbl.config(text="📌" if self.pinned else "📍")
+        if self.pinned:
+            self.lift()
+
     def _drag_start(self, e):
         self._dx = e.x_root - self.winfo_x()
         self._dy = e.y_root - self.winfo_y()

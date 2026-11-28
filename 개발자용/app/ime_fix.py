@@ -254,13 +254,14 @@ class ImeComposer:
                     self._tip.wm_attributes("-topmost", True)
                 except Exception:
                     pass
+                # 테두리 없음 + 입력창과 같은 배경색 → 글자가 위젯에
+                # 바로 쓰이는 것처럼 보인다 (흰 상자 느낌 제거)
                 self._lbl = tk.Label(self._tip, text="", bg=self.bg, fg=self.fg,
-                                     font=self.font, padx=2, pady=0,
-                                     borderwidth=1, relief="solid",
-                                     highlightthickness=0)
+                                     font=self.font, padx=0, pady=0,
+                                     borderwidth=0, highlightthickness=0)
                 self._lbl.pack()
             self._lbl.config(text=s)
-            self._tip.geometry(f"+{x}+{y - 1}")
+            self._tip.geometry(f"+{x}+{y}")
             self._tip.lift()
         except Exception:
             pass

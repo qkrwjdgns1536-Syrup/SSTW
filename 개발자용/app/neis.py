@@ -32,8 +32,21 @@ def _get(path, params, key=None):
     return json.loads(raw.decode("utf-8", "replace"))
 
 
+def _region(x):
+    """짧은 지역명 — 동명 학교 구분용 (예: "서울", "경기")."""
+    loc = (x.get("LCTN_SC_NM") or "").strip()
+    if loc:
+        return loc
+    org = x.get("ATPT_OFCDC_SC_NM") or ""
+    for suf in ("특별시교육청", "특별자치시교육청", "특별자치도교육청",
+                "광역시교육청", "도교육청", "교육청"):
+        if org.endswith(suf):
+            return org[: -len(suf)]
+    return org
+
+
 def school_search(name, key=None):
-    """학교명 → [{org, code, name, kind}] (org=시도교육청코드, code=학교코드)."""
+    """학교명 → [{org, code, name, kind, region}] (동명 학교는 지역으로 구분)."""
     r = _get("schoolInfo", {"SCHUL_NM": name}, key)
     rows = (r.get("schoolInfo") or [{}]) [1:] and r["schoolInfo"][1].get("row") or []
     out = []
@@ -41,7 +54,8 @@ def school_search(name, key=None):
         out.append({"org": x.get("ATPT_OFCDC_SC_CODE", ""),
                     "code": x.get("SD_SCHUL_CODE", ""),
                     "name": x.get("SCHUL_NM", ""),
-                    "kind": x.get("SCHUL_KND_SC_NM", "")})
+                    "kind": x.get("SCHUL_KND_SC_NM", ""),
+                    "region": _region(x)})
     return out
 
 
