@@ -790,15 +790,16 @@ class NoteManager:
         """동그라미 클릭 -> 남은 메모 1개면 바로 펼치기, 2개 이상이면 선택 메뉴."""
         if self._circle is None:
             return
-        timer_open = bool(getattr(self, "timer_state", None) and self.timer_state())
-        # 메모가 1개뿐이고 타이머도 안 접혀 있으면 → 바로 펼친다 (선택 불필요)
-        if len(self.collapsed) == 1 and not timer_open:
+        timer_collapsed = bool(getattr(self, "timer_state", None) and self.timer_state())
+        # 메모가 1개뿐이면 바로 펼친다 — 타이머 접힘 여부와 무관
+        # (타이머/메모 동그라미는 각자 따로 있으므로 섞어서 세면 안 된다)
+        if len(self.collapsed) == 1:
             self.collapsed[0].restore()
             return
         m = tk.Menu(self.root, tearoff=0, bg="#fffbe0", fg=NOTE_TEXT,
                     activebackground=NOTE_BORDER, bd=0, font=("Segoe UI", 10))
         # 타이머가 접혀 있으면 여기서도 다시 켤 수 있게 (찾기 쉬우라고)
-        if timer_open:
+        if timer_collapsed:
             m.add_command(label="⏰ 타이머 보이기", command=self.show_timer)
             m.add_separator()
         if any(not w.pinned for w in self.windows) or any(not w.pinned for w in self.collapsed):

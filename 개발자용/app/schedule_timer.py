@@ -14,6 +14,7 @@ from datetime import datetime
 from tkinter import ttk, messagebox, simpledialog
 
 import updater
+import neis
 from collapse import CollapseCircle, CIRCLES
 from memo import NoteManager
 from resize import Resizer, force_bottom, CURSORS, key_down
@@ -125,9 +126,9 @@ def apply_layered(win, colorkey=None, alpha=1.0):
         pass
 
 WIDGET_W, WIDGET_H = 336, 182
-MIN_W, MIN_H = 260, 150
+MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
@@ -382,13 +383,13 @@ def compute_status(blocks, now_min, now_sec, today_active=True, hour12=False):
                     spans += [("  ·  다음: ", "t"), (nxt["name"], "t"), (" ", "t"),
                               (fmt_hm(nxt["start"], hour12), "time")]
                 title = f"지금 · {b['name']}"
-            return {"state": "in", "title": title, "block": b,
+            return {"state": "in", "title": title, "block": b, "next_block": nxt,
                     "countdown": remain, "progress": 1 - remain / total, "spans": spans}
 
     # 일정 시작 전
     if sec_of_day < first["start"] * 60:
         remain = first["start"] * 60 - sec_of_day
-        return {"state": "before", "title": f"{first['name']}까지",
+        return {"state": "before", "title": f"{first['name']}까지", "next_block": first,
                 "countdown": remain, "progress": None,
                 "spans": [("오늘 일정 ", "t"), (fmt_hm(first["start"], hour12), "time"),
                           (" 시작  ·  ", "t"), (first["name"], "t")]}
@@ -415,7 +416,7 @@ def compute_status(blocks, now_min, now_sec, today_active=True, hour12=False):
     else:
         spans = [("다음: ", "t"), (nxt["name"], "t"), (" ", "t"),
                  (fmt_hm(nxt["start"], hour12), "time"), (" 시작", "t")]
-    return {"state": "gap", "title": "쉬는 시간",
+    return {"state": "gap", "title": "쉬는 시간", "next_block": nxt,
             "countdown": remain, "progress": 1 - remain / max(1, gap),
             "spans": spans}
 
@@ -577,38 +578,36 @@ class Widget:
         r = 18
         self.rect = self._rounded_rect(1, 1, self.w - 2, self.h - 2, r, fill=c["bg"], outline=c["track"], width=1)
 
-        self.pin_btn = self.canvas.create_text(22, 24, text="📌",
+        self.pin_btn = self.canvas.create_text(self.w - 124, 24, text="📌",
                                                font=("Segoe UI", 10), activefill=c["fg"])
         self.title = self.canvas.create_text(44, 24, text="⏰ 시간표 타이머", anchor="w",
                                              fill=c["muted"], font=("Segoe UI", 10, "bold"))
-        # 가장 가까운 D-Day 칩 (📅D-40) — 클릭하면 D-Day 창
-        self.dday_chip = self.canvas.create_text(152, 24, text="", anchor="w",
-                                                 fill=c["muted"], font=("Segoe UI", 8, "bold"))
-        self.canvas.tag_bind(self.dday_chip, "<Button-1>", lambda e: self.open_dday())
-        self.canvas.tag_bind(self.dday_chip, "<Enter>", lambda e: self.canvas.config(cursor="hand2"))
-        self.canvas.tag_bind(self.dday_chip, "<Leave>", lambda e: self.canvas.config(cursor=""))
-        self._dday_cache = (None, "")
         self.state_text = self.canvas.create_text(20, 52, text="", anchor="w",
                                                   fill=c["fg"], font=("Segoe UI", 13, "bold"))
         self.big_font = tkfont.Font(family="Segoe UI", size=38, weight="bold")
-        self.big = self.canvas.create_text(20, 98, text="--:--", anchor="center",
+        self.big = self.canvas.create_text(20, int(WIDGET_H * 0.50), text="--:--", anchor="center",
                                            fill=c["accent"], font=self.big_font)
         # 오전/오후 접두어는 큰 글씨보다 훨씬 작게 별도 표시한다
         self.pre_font = tkfont.Font(family="Segoe UI", size=14, weight="bold")
-        self.big_prefix = self.canvas.create_text(0, 98, text="", anchor="center",
+        self.big_prefix = self.canvas.create_text(0, int(WIDGET_H * 0.50), text="", anchor="center",
                                                   fill=c["accent"], font=self.pre_font)
-        self.pbar_bg = self.canvas.create_rectangle(20, self.h - 50, self.w - 20, self.h - 44, fill=c["track"], outline="")
-        self.pbar = self.canvas.create_rectangle(20, self.h - 50, 20, self.h - 44, fill=c["accent"], outline="")
+        self.pbar_bg = self.canvas.create_rectangle(20, self.h - 58, self.w - 20, self.h - 52, fill=c["track"], outline="")
+        self.pbar = self.canvas.create_rectangle(20, self.h - 58, 20, self.h - 52, fill=c["accent"], outline="")
         self.line_font = tkfont.Font(family="Segoe UI", size=9)
         self._line_items = []
         self._line_cache = None
 
         self.buttons = {}
-        # 상단바에는 ○ ⛶ ✕ 3개만 — 메모/D-Day/설정은 우클릭 메뉴로
-        # (D-Day 는 제목 옆 📅D-40 칩을 누르면 열림)
+        # 상단바: 📌 ○ ⛶ ✕ 4개 (고정 표시는 오른쪽 위 — 메모처럼)
         self._btn("collapse", "○", self.toggle_collapse, self.w - 92)
         self._btn("full", "⛶", self.open_fullscreen, self.w - 60)
         self._btn("close", "✕", self.quit_app, self.w - 28)
+        # 하단 버튼바: 메모 · D-Day · 시간표 · 급식
+        self.bbuttons = {}
+        self._bbtn("memo", "📝 메모", self.new_note)
+        self._bbtn("dday", "📅 D-Day", self.open_dday)
+        self._bbtn("tt", "🗓 시간표", self.open_timetable)
+        self._bbtn("meal", "🍚 급식", self.open_meal)
 
         # 포인터: 잡아끌기(이동) / 가장자리(크기 조절) / 더블클릭(축소) / 우클릭(메뉴)
         self._resizer = Resizer(root, on_end=self._size_changed,
@@ -626,6 +625,12 @@ class Widget:
         self.canvas.tag_bind(self.pin_btn, "<Button-1>", lambda e: self.toggle_pin())
         root.bind("<Configure>", self._on_configure, add="+")
 
+        # NEIS (시간표·급식) — 하루 2회 호출 + 디스크 캐시
+        self._neis_day = None
+        self._tt_subjects = {}
+        self._meal_data = []
+        self._neis_win = None
+        self._neis_busy = False
         self._restore_pos()
         self._layout()
 
@@ -648,7 +653,6 @@ class Widget:
             # 처음 실행 시 방학 D-Day 기본 일정 (2027 겨울방학)
             self.dday_store.add("겨울방학식", "2027-01-07")
             self.dday_store.add("겨울방학 시작", "2027-01-08")
-        self._dday_cache = (None, "")   # 저장소 준비됐으므로 칩 다시 계산
         self.notes.timer_state = lambda: self._circle is not None
         self.notes.show_timer = self.restore
         self.notes.restore()
@@ -668,6 +672,15 @@ class Widget:
         self.canvas.tag_bind(t, "<Enter>", lambda e, i=t: self.canvas.itemconfig(i, fill=self.scheme["fg"]))
         self.canvas.tag_bind(t, "<Leave>", lambda e, i=t: self.canvas.itemconfig(i, fill=self.scheme["muted"]))
         self.buttons[key] = t
+
+    def _bbtn(self, key, label, cmd):
+        """하단 버튼바 버튼 — 4개를 아래에 골고루 배치 (coords 는 _layout 이 잡음)."""
+        t = self.canvas.create_text(0, 0, text=label, fill=self.scheme["muted"],
+                                    font=("Segoe UI", 9), activefill=self.scheme["fg"])
+        self.canvas.tag_bind(t, "<Button-1>", lambda e, c=cmd: c())
+        self.canvas.tag_bind(t, "<Enter>", lambda e, i=t: self.canvas.itemconfig(i, fill=self.scheme["fg"]))
+        self.canvas.tag_bind(t, "<Leave>", lambda e, i=t: self.canvas.itemconfig(i, fill=self.scheme["muted"]))
+        self.bbuttons[key] = t
 
     # -- 포인터(이동/크기 조절/고정) -------------------------------------
     def _zone_at(self, x, y):
@@ -730,8 +743,8 @@ class Widget:
                                       fill=getattr(self, "_cur_bg", self.scheme["bg"]),
                                       outline=self.scheme["track"], width=1)
         self.canvas.tag_lower(self.rect)   # 배경은 항상 맨 아래로 (다시 그려도 글씨를 덮지 않게)
-        self.canvas.coords(self.pin_btn, 22, 24)
-        max_px = max(40, w - 44 - 168)
+        self.canvas.coords(self.pin_btn, w - 124, 24)
+        max_px = max(40, w - 184)
         t = "⏰ 시간표 타이머"
         f = tkfont.Font(family="Segoe UI", size=10, weight="bold")
         if f.measure(t) > max_px:
@@ -741,9 +754,13 @@ class Widget:
         self.canvas.itemconfig(self.title, text=t)
         self.canvas.coords(self.title, 44, 24)
         self.canvas.coords(self.state_text, 20, 52)
-        self.big_font.configure(size=max(28, min(100, int(h * 0.30))))
-        self.canvas.coords(self.big, w // 2, int(h * 0.54))
-        self.canvas.coords(self.pbar_bg, 20, h - 50, w - 20, h - 44)
+        self.big_font.configure(size=max(26, min(100, int(h * 0.27))))
+        self.canvas.coords(self.big, w // 2, int(h * 0.50))
+        self.canvas.coords(self.pbar_bg, 20, h - 58, w - 20, h - 52)
+        for idx, key in enumerate(("memo", "dday", "tt", "meal")):
+            if key in self.bbuttons:
+                self.canvas.coords(self.bbuttons[key],
+                                   int(w * (0.14 + 0.24 * idx)), h - 16)
         self.line_font.configure(size=max(8, min(14, int(h / 20))))
         for key, x in (("collapse", w - 92), ("full", w - 60), ("close", w - 28)):
             if key in self.buttons:
@@ -830,22 +847,83 @@ class Widget:
         pw = (self.pre_font.measure(pre) + 12) if pre else 0
         return pw + tw <= self.w - 24
 
-    def _nearest_dday(self):
-        """가장 가까운 미래 D-Day 문구 (없으면 빈 문자열)."""
-        if DDayStore is None or not getattr(self, "dday_store", None):
-            return ""
-        best = None
-        for it in self.dday_store.items:
-            try:
-                d = days_until(it.get("date", ""))
-            except Exception:
-                continue
-            if d >= 0 and (best is None or d < best):
-                best = d
-        return f"📅{dday_text(best)}" if best is not None else ""
-
     def new_note(self):
-        self.notes.new_note()
+        """새 메모 — 화면 가운데가 아니라 타이머 근처에서 띄운다."""
+        self.notes.new_note(near=self.root)
+
+    # -- NEIS 시간표 / 급식 -------------------------------------------------
+    def _subject_of(self, block):
+        """시간표 블록(예: 3교시)의 오늘 과목 — 없으면 빈 문자열."""
+        if not block:
+            return ""
+        m = re.match(r"(\d+)\s*교시", block.get("name", ""))
+        if not m:
+            return ""
+        return self._tt_subjects.get(int(m.group(1)), "")
+
+    def _neis_refresh(self, force=False):
+        """오늘 시간표+급식 백그라운드 가져오기 (학교 설정이 있을 때만)."""
+        n = self.cfg.get("neis") or {}
+        if not (n.get("org") and n.get("code")):
+            return
+        if self._neis_busy and not force:
+            return
+        ymd = datetime.now().strftime("%Y%m%d")
+        self._neis_busy = True
+
+        def _work():
+            try:
+                data = neis.get_day(n, ymd, force=force)
+            except Exception:
+                data = None
+            try:
+                self.root.after_idle(lambda: self._neis_apply(ymd, data))
+            except Exception:
+                pass
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _neis_apply(self, ymd, data):
+        self._neis_busy = False
+        if not data:
+            return
+        self._neis_day = ymd
+        try:
+            self._tt_subjects = {int(k): v for k, v in (data.get("subjects") or {}).items()}
+        except Exception:
+            self._tt_subjects = {}
+        self._meal_data = data.get("meal") or []
+        self._last_state = None   # 상태문 다시 그리기 (과목 표시)
+        self._line_cache = None
+        # 열려 있는 시간표/급식 창 즉시 갱신
+        try:
+            if self._neis_win is not None and self._neis_win.winfo_exists():
+                self._neis_win.refresh()
+        except Exception:
+            pass
+
+    def open_timetable(self):
+        self._open_neis_win("tt")
+
+    def open_meal(self):
+        self._open_neis_win("meal")
+
+    def _open_neis_win(self, mode):
+        n = self.cfg.get("neis") or {}
+        if not (n.get("org") and n.get("code")):
+            messagebox.showinfo("학교 정보 필요", "설정 → 학교 정보에서 학교를 검색해 저장해 주세요",
+                                parent=self.root)
+            self.open_settings()
+            return
+        if self._neis_win is not None and self._neis_win.winfo_exists():
+            if self._neis_win.mode != mode:
+                self._neis_win.destroy()
+            else:
+                self._neis_win.deiconify(); self._neis_win.lift(); self._neis_win.focus_force()
+                return
+        self._neis_win = NeisWindow(self.root, self, mode)
+        has = self._tt_subjects if mode == "tt" else self._meal_data
+        if not has or self._neis_day != datetime.now().strftime("%Y%m%d"):
+            self._neis_refresh(force=True)
 
     # -- 동그라미로 축소 / 복원 -------------------------------------------
     def _dbl(self, e):
@@ -985,13 +1063,25 @@ class Widget:
         self._last_warn = warn or urgent
 
         big_pre = ""
-        # D-Day 칩 — 날짜가 바뀌었을 때만 다시 계산 (전력 절약)
-        if self._dday_cache[0] != now.date():
-            self._dday_cache = (now.date(), self._nearest_dday())
-            self.canvas.itemconfig(self.dday_chip, text=self._dday_cache[1])
+        # NEIS 오늘 데이터(시간표/급식) — 날짜가 바뀐 경우에만 백그라운드 1회
+        ymd = now.strftime("%Y%m%d")
+        if self._neis_day != ymd:
+            self._neis_refresh()
+        subjects = self._tt_subjects
+        # 수업 준비 알림: 다음 수업이 임박하면 과목을 알려준다
+        nx = st.get("next_block")
+        if st["state"] in ("gap", "before") and st["countdown"] is not None \
+                and st["countdown"] <= int(self.cfg.get("prep_minutes", 3)) * 60:
+            subj = self._subject_of(nx)
+            if subj:
+                st = dict(st, title=f"⏰ {subj} 준비")
         if st["countdown"] is not None:
-            # 일정 중에도 오늘 날짜를 함께 보여준다
-            state_str, state_font = f"{fmt_date(now)} · {st['title']}", ("Segoe UI", 13, "bold")
+            # 일정 중에도 오늘 날짜를 함께 보여준다 (과목을 알면 함께 표시)
+            ttl = st["title"]
+            m = re.search(r"(\d+)\s*교시", ttl)
+            if m and int(m.group(1)) in subjects:
+                ttl = f"{ttl} {subjects[int(m.group(1))]}"
+            state_str, state_font = f"{fmt_date(now)} · {ttl}", ("Segoe UI", 13, "bold")
             cd = st["countdown"]
             full = fmt_countdown(cd)
             short = f"{cd // 3600}:{(cd % 3600) // 60:02d}" if cd >= 3600 else full
@@ -1071,7 +1161,7 @@ class Widget:
 
     def _place_big(self, pre, fill):
         """큰 글씨와 오전/오후 접두어(작은 글씨)를 가운데 정렬로 배치한다."""
-        y = int(self.h * 0.54)
+        y = int(self.h * 0.50)
         tw = self.big_font.measure(self.canvas.itemcget(self.big, "text"))
         if pre:
             self.pre_font.configure(size=max(10, int(int(self.big_font.cget("size")) * 0.38)))
@@ -1097,12 +1187,12 @@ class Widget:
         # 하루 진행 글씨: 줄글과 겹치면 생략
         if day_label and sum(widths) + self.line_font.measure(day_label) + 16 <= self.w - 40:
             self._line_items.append(
-                self.canvas.create_text(self.w - 20, self.h - 26, text=day_label, anchor="e",
+                self.canvas.create_text(self.w - 20, self.h - 40, text=day_label, anchor="e",
                                         fill=text_col, font=self.line_font))
         x = 20
         for (text, kind), wd in zip(spans, widths):
             col = time_col if kind == "time" else text_col
-            item = self.canvas.create_text(x, self.h - 26, text=text, anchor="w",
+            item = self.canvas.create_text(x, self.h - 40, text=text, anchor="w",
                                            fill=col, font=self.line_font)
             self._line_items.append(item)
             x += wd
@@ -1119,6 +1209,56 @@ class Widget:
 # ---------------------------------------------------------------------------
 # 전체 화면 모드
 # ---------------------------------------------------------------------------
+
+class NeisWindow(tk.Toplevel):
+    """오늘 시간표 / 오늘 급식 창 (하단 버튼바에서 열림)."""
+
+    def __init__(self, parent, widget, mode):
+        super().__init__(parent)
+        self.widget = widget
+        self.mode = mode
+        self.title("오늘 시간표" if mode == "tt" else "오늘 급식")
+        self.configure(bg="#ffffff")
+        self.geometry("360x430")
+        self.resizable(False, False)
+        top = tk.Frame(self, bg="#ffffff")
+        top.pack(fill="x", padx=12, pady=(10, 4))
+        tk.Label(top, text="🗓 오늘 시간표" if mode == "tt" else "🍚 오늘 급식",
+                 font=("Segoe UI", 13, "bold"), bg="#ffffff").pack(side="left")
+        tk.Button(top, text="새로고침", command=self._reload,
+                  font=("Segoe UI", 9), bd=0, padx=8).pack(side="right")
+        self.body = tk.Label(self, text="가져오는 중…", justify="left", anchor="nw",
+                             font=("Segoe UI", 11), bg="#ffffff", fg="#333")
+        self.body.pack(fill="both", expand=True, padx=14, pady=6)
+        self.hint = tk.Label(self, text="", font=("Segoe UI", 8), bg="#ffffff", fg="#8a8f9e")
+        self.hint.pack(fill="x", padx=14, pady=(0, 8))
+        self.refresh()
+
+    def refresh(self):
+        w = self.widget
+        if self.mode == "tt":
+            if not w._tt_subjects:
+                self.body.config(text="가져오는 중…")
+                return
+            lines = []
+            for p in sorted(w._tt_subjects):
+                lines.append(f"{p}교시   {w._tt_subjects[p]}")
+            self.body.config(text="\n".join(lines))
+            n = w.cfg.get("neis") or {}
+            self.hint.config(text=f"{n.get('name', '')} · {n.get('grade', '')}학년 {n.get('cls', '')}반")
+        else:
+            if not w._meal_data:
+                self.body.config(text="가져오는 중…")
+                return
+            parts = []
+            for name, menu in w._meal_data:
+                parts.append(f"■ {name}\n{menu}")
+            self.body.config(text="\n\n".join(parts))
+
+    def _reload(self):
+        self.widget._neis_refresh(force=True)
+        self.body.config(text="가져오는 중…")
+
 
 class Fullscreen(tk.Toplevel):
     def __init__(self, parent, widget):
@@ -1224,8 +1364,9 @@ class SettingsWindow(tk.Toplevel):
         self.title(f"{APP_NAME} 설정")
         self.configure(bg="#f4f5f8")
         # 일반 창처럼 동작 (항상 위 고정 아님 — 사용자 요청)
-        self.geometry("620x800")
-        self.resizable(False, False)
+        self.geometry("620x840")
+        self.resizable(True, True)
+        self.minsize(560, 560)
         try:
             self.iconbitmap(widget.root.wm_iconbitmap())  # 부모 아이콘 상속 시도
         except Exception:
@@ -1240,12 +1381,10 @@ class SettingsWindow(tk.Toplevel):
 
         nb = ttk.Notebook(self)
 
-        self.tab_table = ttk.Frame(nb)
-        self.tab_gen = ttk.Frame(nb)
-        self.tab_opts = ttk.Frame(nb)
-        nb.add(self.tab_table, text="  시간표  ")
-        nb.add(self.tab_gen, text="  하루 자동 생성  ")
-        nb.add(self.tab_opts, text="  설정  ")
+        # 탭 내용이 길어도 잘리지 않게 — 각 탭을 스크롤 가능하게 감싼다
+        self.tab_table = self._scroll_tab(nb, "  시간표  ")
+        self.tab_gen = self._scroll_tab(nb, "  하루 자동 생성  ")
+        self.tab_opts = self._scroll_tab(nb, "  설정  ")
 
         self._build_table_tab()
         self._build_gen_tab()
@@ -1265,6 +1404,43 @@ class SettingsWindow(tk.Toplevel):
         tk.Button(bar, text="취소", command=self.destroy,
                   font=("Segoe UI", 10), width=12, bd=0, padx=10, pady=6).pack(side="right", padx=6)
         nb.pack(fill="both", expand=True, padx=10, pady=10)
+        self.nb = nb
+        # 마우스 휠 — 현재 보이는 탭만 스크롤 (창 닫히면 해제)
+
+        def _wheel(e):
+            try:
+                cur = nb.nametowidget(nb.select())
+                cur.canvas.yview_scroll(int(-e.delta / 120), "units")
+            except Exception:
+                pass
+        self._wheel_fn = _wheel
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.bind_all(seq, _wheel, add="+")
+        self.bind("<Destroy>", self._unbind_wheel, add="+")
+
+    def _unbind_wheel(self, _e):
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            try:
+                self.unbind_all(seq)
+            except Exception:
+                pass
+
+    def _scroll_tab(self, nb, label):
+        """노트북 탭을 스크롤 가능한 내부 프레임으로 만든다 (하단 글씨 잘림 방지)."""
+        outer = tk.Frame(nb, bg="#f4f5f8")
+        canvas = tk.Canvas(outer, bg="#f4f5f8", highlightthickness=0)
+        vsb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg="#f4f5f8")
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e, c=canvas, wi=win_id:
+                  (c.configure(scrollregion=c.bbox("all")),
+                   c.itemconfig(wi, width=max(c.winfo_width(), inner.winfo_reqwidth()))))
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        outer.canvas = canvas          # 휠 핸들러가 현재 탭의 캔버스를 찾게
+        nb.add(outer, text=label)
+        return inner
 
     # -- 시간표 탭 ---------------------------------------------------------
     def _build_table_tab(self):
@@ -1618,9 +1794,51 @@ class SettingsWindow(tk.Toplevel):
         self._mark_scheme(self.widget.cfg.get("scheme", "dark_amber"))
 
         tk.Label(f, text="고정(📌) 표시", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
-        tk.Label(f, text="위젯 왼쪽 위 📌 를 누르면 항상 위에 고정되고, 다시 누르면(📍) 항상 맨 아래에 깔려요.\n"
+        tk.Label(f, text="위젯 오른쪽 위 📌 를 누르면 항상 위에 고정되고, 다시 누르면(📍) 항상 맨 아래에 깔려요.\n"
                          "메모는 상단바의 📌 로 각각 따로 설정할 수 있고, Ctrl+Alt+P 로도 위젯을 고정/해제할 수 있어요.",
                  font=("Segoe UI", 9), fg="#5a5f6e", justify="left").pack(anchor="w", padx=14)
+
+        # -- 학교 정보 (NEIS — 시간표·급식 자동 가져오기) --
+        tk.Label(f, text="학교 정보 (시간표·급식 자동 가져오기)",
+                 font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(18, 4))
+        n0 = self.widget.cfg.get("neis") or {}
+        srow = tk.Frame(f)
+        srow.pack(anchor="w", padx=14)
+        tk.Label(srow, text="학교명", font=("Segoe UI", 10)).pack(side="left")
+        self.school_var = tk.StringVar(value=n0.get("name", ""))
+        tk.Entry(srow, textvariable=self.school_var, width=20,
+                 font=("Segoe UI", 10)).pack(side="left", padx=6)
+        tk.Button(srow, text="검색", command=self._search_school,
+                  font=("Segoe UI", 9), width=6, bd=0, padx=6).pack(side="left")
+        self.school_combo = ttk.Combobox(f, state="disabled", width=42, font=("Segoe UI", 9))
+        self.school_combo.pack(anchor="w", padx=14, pady=(4, 2))
+        self._school_hits = []
+        crow = tk.Frame(f)
+        crow.pack(anchor="w", padx=14, pady=(2, 0))
+        tk.Label(crow, text="학년", font=("Segoe UI", 10)).pack(side="left")
+        self.grade_var = tk.StringVar(value=str(n0.get("grade", "")))
+        tk.Entry(crow, textvariable=self.grade_var, width=4, font=("Segoe UI", 10)).pack(side="left", padx=(4, 12))
+        tk.Label(crow, text="반", font=("Segoe UI", 10)).pack(side="left")
+        self.cls_var = tk.StringVar(value=str(n0.get("cls", "")))
+        tk.Entry(crow, textvariable=self.cls_var, width=4, font=("Segoe UI", 10)).pack(side="left", padx=(4, 12))
+        tk.Label(crow, text="수업 준비 알림", font=("Segoe UI", 10)).pack(side="left")
+        self.prep_var = tk.StringVar(value=str(self.widget.cfg.get("prep_minutes", 3)))
+        tk.Spinbox(crow, from_=0, to=15, textvariable=self.prep_var, width=3,
+                   font=("Segoe UI", 10)).pack(side="left", padx=4)
+        tk.Label(crow, text="분 전에 과목을 보여줘요", font=("Segoe UI", 9),
+                 fg="#5a5f6e").pack(side="left")
+        tk.Label(f, text="※ 나비스(NEIS) 공개 API를 하루 2회만 호출해요(전력·용량 영향 없음).\n"
+                         "※ 인증키는 선택이에요 — 없이도 돼요. 키는 개인정보가 아니지만,\n"
+                         "　 공개 GitHub 등에는 올리지 마세요. 노출 시 네이스에서 재발급하면 돼요.",
+                 font=("Segoe UI", 9), fg="#8a8f9e", justify="left").pack(anchor="w", padx=14, pady=(4, 0))
+        krow = tk.Frame(f)
+        krow.pack(anchor="w", padx=14, pady=(4, 0))
+        tk.Label(krow, text="NEIS 인증키 (선택)", font=("Segoe UI", 9)).pack(side="left")
+        self.neiskey_var = tk.StringVar(value=n0.get("key", ""))
+        tk.Entry(krow, textvariable=self.neiskey_var, width=24, show="*",
+                 font=("Segoe UI", 9)).pack(side="left", padx=6)
+
+        tk.Label(f, text="자동 업데이트", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(18, 4))
 
         tk.Label(f, text="자동 업데이트", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
         self.update_var = tk.BooleanVar(value=self.widget.cfg.get("update_auto", True))
@@ -1646,6 +1864,24 @@ class SettingsWindow(tk.Toplevel):
         tk.Label(f, text="위젯을 끌어서 바탕화면 원하는 위치에 놓을 수 있어요.\n"
                          "오른쪽 클릭 메뉴에서 빠르게 설정할 수 있어요.",
                  font=("Segoe UI", 9), fg="#8a8f9e", justify="left").pack(anchor="w", padx=14, pady=16)
+
+    def _search_school(self):
+        """NEIS 학교 검색 → 결과를 콤보박스로."""
+        name = self.school_var.get().strip()
+        if not name:
+            return
+        try:
+            hits = neis.school_search(name)
+        except Exception as ex:
+            messagebox.showerror("검색 실패", f"학교 검색이 실패했어요\n{ex}", parent=self)
+            return
+        if not hits:
+            messagebox.showinfo("검색 결과", "해당 이름의 학교가 없어요", parent=self)
+            return
+        self._school_hits = hits
+        self.school_combo.config(state="readonly",
+                                 values=[f"{h['name']} ({h['kind']})" for h in hits])
+        self.school_combo.current(0)
 
     def _refresh_time_preview(self):
         """선택한 시간 표시 방식의 예시를 보여준다 (주기 갱신 없음)."""
@@ -1711,6 +1947,9 @@ class SettingsWindow(tk.Toplevel):
             warn = int(self.warn_var.get())
             if not (1 <= warn <= 15):
                 raise ValueError("정리 알림 시간은 1~15분 사이여야 해요")
+            prep = int(self.prep_var.get())
+            if not (0 <= prep <= 15):
+                raise ValueError("수업 준비 알림은 0~15분 사이여야 해요")
             alpha = float(self.alpha_var.get())
         except Exception as ex:
             messagebox.showerror("오류", f"입력을 확인해 주세요\n{ex}", parent=self)
@@ -1725,11 +1964,38 @@ class SettingsWindow(tk.Toplevel):
         self.widget.cfg["hour12"] = bool(self.hour12_var.get())
         self.widget.cfg["update_auto"] = bool(self.update_var.get())
         self.widget.cfg["update_token"] = self.token_var.get().strip()
+        self.widget.cfg["prep_minutes"] = prep
+        # 학교 정보 (검색해서 콤보박스에서 선택한 학교 기준으로 저장)
+        n_old = self.widget.cfg.get("neis") or {}
+        n_new = {"name": self.school_var.get().strip(),
+                 "grade": self.grade_var.get().strip(),
+                 "cls": self.cls_var.get().strip(),
+                 "key": self.neiskey_var.get().strip()}
+        if self._school_hits and 0 <= self.school_combo.current() < len(self._school_hits):
+            h = self._school_hits[self.school_combo.current()]
+            n_new.update({"org": h["org"], "code": h["code"], "kind": h["kind"],
+                          "name": h["name"]})
+        else:
+            # 검색 없이 저장한 경우 — 기존 학교 코드 유지(이름만 갱신)
+            for k in ("org", "code", "kind"):
+                if k in n_old:
+                    n_new[k] = n_old[k]
+        self.widget.cfg["neis"] = n_new
         self.widget.cfg["first_run"] = False
         save_config(self.widget.cfg)
         self.widget.apply_transparency()
         self.widget.apply_pin()
+        # 학교 정보가 바뀌었으면 오늘 데이터 다시 가져오기
+        self.widget._neis_day = None
+        self._neis_prewarm()
         self.destroy()
+
+    def _neis_prewarm(self):
+        """저장 직후 오늘 데이터를 미리 가져온다 (조용히, 실패 무시)."""
+        w = self.widget
+        if (w.cfg.get("neis") or {}).get("org"):
+            w._neis_day = None
+            w._neis_refresh(force=True)
 
 
 # ---------------------------------------------------------------------------

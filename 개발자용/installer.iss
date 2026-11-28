@@ -2,7 +2,7 @@
 ; 빌드: build.bat 또는 "ISCC installer.iss"
 
 #define MyAppName "시간표 타이머 위젯"
-#define MyAppVersion "2.2.0"
+#define MyAppVersion "2.3.0"
 #define MyAppPublisher "Schedule Timer Widget"
 #define MyAppExeName "ScheduleTimerWidget.exe"
 
@@ -42,3 +42,16 @@ Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: st
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 실행"; Flags: nowait postinstall skipifsilent
+
+[Code]
+// 설치 전 실행 중인 앱을 조용히 종료 — "파일 교체 실패" 오류 방지
+// (앱이 안 떠 있으면 taskkill 이 실패해도 무시하고 진행)
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+begin
+  Exec('taskkill', '/F /IM ScheduleTimerWidget.exe', '', SW_HIDE,
+       ewWaitUntilTerminated, ResultCode);
+  Sleep(500);   // 파일 핸들 해제 대기
+  Result := '';  // 항상 설치 계속 (오류 무시)
+end;
