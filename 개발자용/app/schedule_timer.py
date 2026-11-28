@@ -17,6 +17,10 @@ import updater
 from collapse import CollapseCircle, CIRCLES
 from memo import NoteManager
 from resize import Resizer, force_bottom, CURSORS, key_down
+try:
+    from dday import DDayStore, DdayWindow, days_until, dday_text
+except Exception:
+    DDayStore = DdayWindow = None
 
 try:
     import winsound
@@ -123,7 +127,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 150
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "1.9.0"
+APP_VERSION = "2.0.0"
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
@@ -148,14 +152,14 @@ def default_groups():
         {"name": "6교시", "start": "14:30", "end": "15:15"},
     ]
     return [
+        {"name": "월/수/금 시간표", "days": [0, 2, 4],  # 월 · 수 · 금 (목록 맨 위)
+         "blocks": [dict(b) for b in base] + [
+             {"name": "퇴근", "start": "15:15", "end": "16:30"},
+         ]},
         {"name": "화/목 시간표", "days": [1, 3],    # 화 · 목
          "blocks": [dict(b) for b in base] + [
              {"name": "7교시", "start": "15:25", "end": "16:10"},
              {"name": "퇴근", "start": "16:10", "end": "16:30"},
-         ]},
-        {"name": "월/수/금 시간표", "days": [0, 2, 4],  # 월 · 수 · 금
-         "blocks": [dict(b) for b in base] + [
-             {"name": "퇴근", "start": "15:15", "end": "16:30"},
          ]},
     ]
 
@@ -191,6 +195,12 @@ def load_config():
     cfg.pop("days", None)
     if not cfg.get("groups"):
         cfg["groups"] = default_groups()
+    # 시간표 목록은 앞 요일 순(월→일)으로 정렬 — 월/수/금이 화/목보다 위
+    try:
+        cfg["groups"] = sorted(cfg["groups"],
+                               key=lambda g: min(g.get("days") or [9]))
+    except Exception:
+        pass
     # 구버전 "layer" 설정 -> 고정(📌) 설정으로 변환
     if "widget_pinned" not in cfg:
         cfg["widget_pinned"] = cfg.get("layer", "top") != "bottom"
@@ -319,6 +329,8 @@ def _to24(val, ampm):
             h, m = int(digits), 0
         else:
             return ""
+        if h > 12:      # 이미 24시간 값이면 오전/오후는 무시 (16:30 보호)
+            return f"{h:02d}:{m:02d}"
         if ampm == "오후" and h != 12:
             h += 12
         if ampm == "오전" and h == 12:
@@ -329,6 +341,7 @@ def _to24(val, ampm):
 
 
 _font_cache = {}
+_update_cache = {}   # 세션 동안 내려받은 업데이트 {"ver", "path"} — 버튼 → 즉시 설치
 
 
 def _measure(text, font_tuple):
@@ -466,8 +479,10 @@ def parse_pasted(text):
 # 자동 업데이트
 # ---------------------------------------------------------------------------
 
-def run_update_check(root, cfg, status_cb=None):
-    """백그라운드에서 새 버전을 확인하고, 있으면 내려받아 교체·재시작한다."""
+def run_update_check(root, cfg, status_cb=None, prompt=True):
+    """새 버전을 확인한다 — 쌤보드 방식: 먼저 백그라운드로 내려받아 두고,
+    '준비 완료' 알림에서 [업데이트]를 누르면 즉시 설치·재시작.
+    prompt=False면 확인 없이 바로 설치한다. 실패해도 조용히 넘어간다."""
     def work():
         def say(msg):
             if status_cb and msg:
@@ -475,31 +490,60 @@ def run_update_check(root, cfg, status_cb=None):
         try:
             rel = updater.latest_release(cfg.get("update_token") or None)
             if not rel:
-                say("업데이트 확인 실패 — 비공개 저장소라 인증이 필요할 수 있어요. "
-                    "GitHub 토큰 등록 또는 gh 로그인을 확인해 주세요")
+                say("업데이트 확인 실패 — 인터넷 연결을 확인해 주세요")
                 return
             if updater.version_tuple(rel["version"]) <= updater.version_tuple(APP_VERSION):
+                cfg.pop("update_available", None)
                 say(f"최신 버전이에요 (v{APP_VERSION})")
                 return
             if cfg.get("updated_to") == rel["version"]:
                 say(f"v{rel['version']} 업데이트 완료 — 재시작하면 적용돼요")
                 return
-            say(f"새 버전 v{rel['version']} 다운로드 중...")
+            ver = rel["version"]
+            cfg["update_available"] = ver   # 메뉴/설정에 업데이트 버튼 표시용
+            save_config(cfg)
+
+            def apply_now(path):
+                cfg["updated_to"] = ver
+                cfg.pop("update_available", None)
+                save_config(cfg)
+                say(f"v{ver} 적용 — 재시작해요")
+                if updater.apply_update(path):
+                    root.after(800, os._exit, 0)
+                else:
+                    say("업데이트 적용에 실패했어요")
+
+            def offer(path):
+                _update_cache.update({"ver": ver, "path": path})
+                if not prompt:      # 사용자가 버튼을 눌렀음 → 바로 설치
+                    apply_now(path)
+                    return
+                if cfg.get("update_dismissed") == ver:
+                    say(f"새 버전 v{ver} — 메뉴의 [⬆ 업데이트]로 설치할 수 있어요")
+                    return
+
+                def ask():
+                    if messagebox.askyesno("새 버전 준비 완료",
+                                           f"v{ver} 다운로드가 끝났어요!\n지금 설치할까요?\n\n"
+                                           f"예 = 지금 설치 (재시작) · 아니오 = 나중에"):
+                        apply_now(path)
+                    else:
+                        cfg["update_dismissed"] = ver   # 같은 버전은 다시 안 물음
+                        save_config(cfg)
+                root.after(0, ask)
+
+            # 이미 받아둔 파일이 있으면 재사용 (버튼 → 즉시 설치)
+            cached = _update_cache.get("path") if _update_cache.get("ver") == ver else None
+            if cached and os.path.exists(cached):
+                offer(cached)
+                return
+            say(f"새 버전 v{ver} 다운로드 중...")
             dest = os.path.join(tempfile.gettempdir(), "ScheduleTimerWidget-update")
             path = updater.download_asset(rel["tag"], dest, cfg.get("update_token") or None)
             if not path:
                 say("다운로드에 실패했어요")
                 return
-            cfg["updated_to"] = rel["version"]
-            save_config(cfg)
-
-            def apply():
-                say(f"v{rel['version']} 적용 — 재시작해요")
-                if updater.apply_update(path):
-                    root.after(800, os._exit, 0)
-                else:
-                    say("업데이트 적용에 실패했어요")
-            root.after(0, apply)
+            offer(path)
         except Exception as ex:
             say(f"업데이트 확인 실패: {ex}")
 
@@ -537,6 +581,13 @@ class Widget:
                                                font=("Segoe UI", 10), activefill=c["fg"])
         self.title = self.canvas.create_text(44, 24, text="⏰ 시간표 타이머", anchor="w",
                                              fill=c["muted"], font=("Segoe UI", 10, "bold"))
+        # 가장 가까운 D-Day 칩 (📅D-40) — 클릭하면 D-Day 창
+        self.dday_chip = self.canvas.create_text(152, 24, text="", anchor="w",
+                                                 fill=c["muted"], font=("Segoe UI", 8, "bold"))
+        self.canvas.tag_bind(self.dday_chip, "<Button-1>", lambda e: self.open_dday())
+        self.canvas.tag_bind(self.dday_chip, "<Enter>", lambda e: self.canvas.config(cursor="hand2"))
+        self.canvas.tag_bind(self.dday_chip, "<Leave>", lambda e: self.canvas.config(cursor=""))
+        self._dday_cache = (None, "")
         self.state_text = self.canvas.create_text(20, 52, text="", anchor="w",
                                                   fill=c["fg"], font=("Segoe UI", 13, "bold"))
         self.big_font = tkfont.Font(family="Segoe UI", size=38, weight="bold")
@@ -553,8 +604,9 @@ class Widget:
         self._line_cache = None
 
         self.buttons = {}
-        self._btn("collapse", "○", self.toggle_collapse, self.w - 156)
-        self._btn("memo", "📝", self.new_note, self.w - 124)
+        self._btn("collapse", "○", self.toggle_collapse, self.w - 188)
+        self._btn("memo", "📝", self.new_note, self.w - 156)
+        self._btn("dday", "📅", self.open_dday, self.w - 124)
         self._btn("settings", "⚙", self.open_settings, self.w - 92)
         self._btn("full", "⛶", self.open_fullscreen, self.w - 60)
         self._btn("close", "✕", self.quit_app, self.w - 28)
@@ -591,6 +643,13 @@ class Widget:
 
         # 포스트잇 메모 (자동 저장 · 시작 시 복원)
         self.notes = NoteManager(self.root, os.path.join(CONFIG_DIR, "notes.json"))
+        self.dday_store = DDayStore() if DDayStore else None
+        self.dday_win = None
+        if self.dday_store is not None and not self.dday_store.items:
+            # 처음 실행 시 방학 D-Day 기본 일정 (2027 겨울방학)
+            self.dday_store.add("겨울방학식", "2027-01-07")
+            self.dday_store.add("겨울방학 시작", "2027-01-08")
+        self._dday_cache = (None, "")   # 저장소 준비됐으므로 칩 다시 계산
         self.notes.timer_state = lambda: self._circle is not None
         self.notes.show_timer = self.restore
         self.notes.restore()
@@ -716,10 +775,15 @@ class Widget:
         menu = tk.Menu(self.root, tearoff=0, bg=self.scheme["menu_bg"], fg=self.scheme["fg"],
                        activebackground=self.scheme["accent"], activeforeground=self.scheme["on_accent"],
                        bd=0, font=("Segoe UI", 10))
+        if self.cfg.get("update_available"):
+            menu.add_command(label=f"⬆ v{self.cfg['update_available']} 업데이트",
+                             command=self.start_update)
+            menu.add_separator()
         menu.add_command(label="고정 해제 (항상 아래)" if self.cfg.get("widget_pinned", True) else "고정 (항상 위)",
                          command=self.toggle_pin)
         menu.add_command(label="메모 추가", command=self.new_note)
         menu.add_command(label="닫은 메모 열기", command=self.notes.open_closed)
+        menu.add_command(label="📅 D-Day", command=self.open_dday)
         menu.add_command(label="시간표 수정", command=self.open_settings)
         menu.add_command(label="전체 화면", command=self.open_fullscreen)
         menu.add_checkbutton(label="알림음",
@@ -734,6 +798,47 @@ class Widget:
         save_config(self.cfg)
 
     # -- 창 열기 -----------------------------------------------------------
+    def open_dday(self):
+        """📅 D-Day 관리 창 — 이미 띄워져 있으면 복원(최소화 포함)."""
+        if DdayWindow is None or self.dday_store is None:
+            return
+        if self.dday_win is not None and self.dday_win.winfo_exists():
+            self.dday_win.deiconify()
+            self.dday_win.lift()
+            self.dday_win.focus_force()
+            return
+        self.dday_win = DdayWindow(self.root, self.dday_store,
+                                   confirm=messagebox.askyesno)
+
+    def start_update(self):
+        """알림/메뉴의 [업데이트] — 확인 후 자동 업데이트 (쌤보드 방식)."""
+        ver = self.cfg.get("update_available") or ""
+        if not messagebox.askyesno("업데이트",
+                                   f"v{ver}으로 업데이트할까요?\n"
+                                   f"(내려받은 뒤 자동으로 재시작돼요)",
+                                   parent=self.root):
+            return
+        run_update_check(self.root, self.cfg, prompt=False,
+                         status_cb=self._update_error)
+
+    def _update_error(self, msg):
+        if msg and "실패" in msg:
+            messagebox.showerror("업데이트", msg, parent=self.root)
+
+    def _nearest_dday(self):
+        """가장 가까운 미래 D-Day 문구 (없으면 빈 문자열)."""
+        if DDayStore is None or not getattr(self, "dday_store", None):
+            return ""
+        best = None
+        for it in self.dday_store.items:
+            try:
+                d = days_until(it.get("date", ""))
+            except Exception:
+                continue
+            if d >= 0 and (best is None or d < best):
+                best = d
+        return f"📅{dday_text(best)}" if best is not None else ""
+
     def new_note(self):
         self.notes.new_note()
 
@@ -824,6 +929,7 @@ class Widget:
 
     def open_settings(self):
         if self.settings is not None and self.settings.winfo_exists():
+            self.settings.deiconify()   # 최소화(-) 상태였으면 복원
             self.settings.lift()
             self.settings.focus_force()
             return
@@ -874,6 +980,10 @@ class Widget:
         self._last_warn = warn or urgent
 
         big_pre = ""
+        # D-Day 칩 — 날짜가 바뀌었을 때만 다시 계산 (전력 절약)
+        if self._dday_cache[0] != now.date():
+            self._dday_cache = (now.date(), self._nearest_dday())
+            self.canvas.itemconfig(self.dday_chip, text=self._dday_cache[1])
         if st["countdown"] is not None:
             # 일정 중에도 오늘 날짜를 함께 보여준다
             state_str, state_font = f"{fmt_date(now)} · {st['title']}", ("Segoe UI", 13, "bold")
@@ -1102,8 +1212,8 @@ class SettingsWindow(tk.Toplevel):
         self.widget = widget
         self.title(f"{APP_NAME} 설정")
         self.configure(bg="#f4f5f8")
-        self.wm_attributes("-topmost", True)
-        self.geometry("620x720")
+        # 일반 창처럼 동작 (항상 위 고정 아님 — 사용자 요청)
+        self.geometry("620x800")
         self.resizable(False, False)
         try:
             self.iconbitmap(widget.root.wm_iconbitmap())  # 부모 아이콘 상속 시도
@@ -1160,7 +1270,7 @@ class SettingsWindow(tk.Toplevel):
         tk.Button(grow, text="＋ 새 그룹", command=self.add_group, bd=0).pack(side="left", padx=2)
         tk.Button(grow, text="이름 바꾸기", command=self.rename_group, bd=0).pack(side="left", padx=2)
         tk.Button(grow, text="그룹 삭제", command=self.del_group, bd=0, fg="#b03a3a").pack(side="left", padx=2)
-        tk.Button(grow, text="모두 삭제", command=self.clear_all_groups, bd=0, fg="#b03a3a").pack(side="left", padx=2)
+        tk.Button(grow, text="일정 모두 삭제", command=self.clear_all_groups, bd=0, fg="#b03a3a").pack(side="left", padx=2)
         self._refresh_combo()
 
         # -- 이 시간표가 쓰이는 요일 --
@@ -1215,7 +1325,8 @@ class SettingsWindow(tk.Toplevel):
                 continue
             if not s and not e:
                 continue
-            if hour12 and ampm_s is not None:
+            # 오전/오후 콤보가 있으면 언제나 반영 (24시간 모드로 바뀌어도 유실 방지)
+            if ampm_s is not None:
                 s = _to24(s, ampm_s.get())
                 e = _to24(e, ampm_e.get())
             rows.append({"name": name or "일정", "start": s, "end": e})
@@ -1271,15 +1382,17 @@ class SettingsWindow(tk.Toplevel):
         self._load_group(min(self.group_idx, len(self.groups) - 1))
 
     def clear_all_groups(self):
-        """모든 시간표를 한 번에 삭제한다 (빈 시간표 1개를 새로 만든다)."""
-        if not messagebox.askyesno("모두 삭제",
-                                   "모든 시간표를 삭제할까요?\n(빈 시간표 1개가 새로 만들어져요)",
+        """모든 시간표의 일정(행)을 모두 삭제한다 — 그룹과 요일 설정은 남긴다."""
+        total = sum(len(g.get("blocks", [])) for g in self.groups)
+        if not messagebox.askyesno("일정 모두 삭제",
+                                   f"모든 시간표의 일정 {total}개를 삭제할까요?\n"
+                                   f"(시간표 그룹과 요일 설정은 남아있어요)",
                                    parent=self):
             return
-        self.groups = [{"name": "새 시간표 1", "days": [], "blocks": []}]
+        for g in self.groups:
+            g["blocks"] = []
         self.row_entries = []
-        self.group_idx = 0
-        self._load_group(0)
+        self._load_group(self.group_idx)
 
     def _rebuild_rows(self):
         for child in self.rows_frame.winfo_children():
@@ -1356,7 +1469,6 @@ class SettingsWindow(tk.Toplevel):
         dlg = tk.Toplevel(self)
         dlg.title("목록 붙여넣기")
         dlg.geometry("520x360")
-        dlg.wm_attributes("-topmost", True)
         tk.Label(dlg, text="시간표를 한 줄에 하나씩 붙여넣으세요. 시작·종료 시각을 자동으로 찾아요.\n"
                            "예) 1교시 09:00 09:50  /  09:00~09:50 수학  /  오전 9:00 - 오전 9:50",
                  justify="left", anchor="w", font=("Segoe UI", 9)).pack(fill="x", padx=10, pady=8)
@@ -1501,7 +1613,7 @@ class SettingsWindow(tk.Toplevel):
 
         tk.Label(f, text="자동 업데이트", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
         self.update_var = tk.BooleanVar(value=self.widget.cfg.get("update_auto", True))
-        tk.Checkbutton(f, text="새 버전이 나오면 앱이 알아서 업데이트돼요 (재시작 포함)",
+        tk.Checkbutton(f, text="새 버전이 나오면 알림이 뜨고, 버튼 하나로 업데이트돼요",
                        variable=self.update_var, font=("Segoe UI", 10)).pack(anchor="w", padx=14)
         up_row = tk.Frame(f)
         up_row.pack(anchor="w", padx=14, pady=(6, 2))
@@ -1511,13 +1623,14 @@ class SettingsWindow(tk.Toplevel):
         self.update_status.pack(side="left", padx=10)
         tok_row = tk.Frame(f)
         tok_row.pack(anchor="w", padx=14, pady=(2, 4))
-        tk.Label(tok_row, text="GitHub 토큰 (선택)", font=("Segoe UI", 9)).pack(side="left")
+        tk.Label(tok_row, text="GitHub 토큰 (고급 · 선택)", font=("Segoe UI", 9)).pack(side="left")
         self.token_var = tk.StringVar(value=self.widget.cfg.get("update_token", ""))
         tk.Entry(tok_row, textvariable=self.token_var, width=28, show="*",
                  font=("Segoe UI", 9)).pack(side="left", padx=6)
-        tk.Label(f, text="※ 비공개 GitHub 저장소에서 업데이트를 받으려면 인증이 필요해요. "
-                         "gh 로그인된 PC면 토큰 없이도 되고, 아니면 개인용 액세스 토큰을 넣으세요",
-                 fg="#8a8f9e", font=("Segoe UI", 8)).pack(anchor="w", padx=14)
+        tk.Label(f, text="※ 공개 GitHub 저장소에서 업데이트를 받아와요 — 토큰 없이도 돼요.\n"
+                         "※ 새 버전이 나오면 알림이 뜨고, [업데이트]를 누르면 자동으로 설치돼요.",
+                 justify="left", anchor="w", wraplength=560,
+                 font=("Segoe UI", 9), fg="#5a6474", bg="#f4f5f8").pack(fill="x", padx=14, pady=(0, 8))
 
         tk.Label(f, text="위젯을 끌어서 바탕화면 원하는 위치에 놓을 수 있어요.\n"
                          "오른쪽 클릭 메뉴에서 빠르게 설정할 수 있어요.",
@@ -1543,6 +1656,14 @@ class SettingsWindow(tk.Toplevel):
         for attr in ("_last_state", "_last_state_key", "_last_big", "_last_pbar"):
             setattr(self.widget, attr, None if attr != "_last_pbar" else ())
         self._refresh_time_preview()
+        # 편집 중인 시간표를 새 형식으로 다시 그린다 — 16:30 ↔ 4:30 오후 변환
+        # (오전/오후 정보 유실로 16:30이 04:30이 되던 버그 방지)
+        try:
+            rows = self._collect_rows()          # 24시간으로 안전 확정
+            self.groups[self.group_idx]["blocks"] = rows
+            self._rebuild_rows()
+        except Exception:
+            pass
 
     def _mark_scheme(self, key):
         """선택된 색 조합에 테두리를 표시한다."""

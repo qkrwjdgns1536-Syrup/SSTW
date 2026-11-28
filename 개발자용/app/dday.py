@@ -1,0 +1,420 @@
+# -*- coding: utf-8 -*-
+"""D-Day 위젯 — 방학/개학 등 남은 날짜 카운트다운 관리 (교사용).
+
+- DDayStore: ddays.json 원자적 저장(tmp+rename) + .bak 백업 + 손상 시 복구
+  (memo.py 의 NotesStore 와 동일한 안전 패턴)
+- DdayWindow: 관리 창 — 항목 추가/삭제 즉시 자동 저장, 헤더 드래그 이동,
+  우하단 grip 크기 조절 (resize.Resizer 사용, import 실패 시 폴백)
+- days_until(date_str, now=None): 순수 함수 — 남은 일수 (오늘=0, 지나면 음수)
+- 전력 절약: 주기적 after() 타이머 절대 없음 — 날짜는 표시 시점에만 계산
+"""
+import json
+import os
+import re
+import tkinter as tk
+import uuid
+from datetime import date, datetime
+from tkinter import messagebox
+
+DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
+                        "ScheduleTimerWidget")
+DATA_PATH = os.path.join(DATA_DIR, "ddays.json")
+
+WIN_BG = "#ffffff"          # 흰색/밝은 배경 기본 테마
+LIST_BG = "#ffffff"
+HEADER_BG = "#eef2fb"
+ACCENT = "#1a73e8"
+TEXT = "#202124"
+MUTE = "#6b7280"
+PAST = "#9aa0a6"
+TODAY = "#d93025"
+ROW_ALT = "#f6f8fc"
+
+FONT = ("Segoe UI", 10)
+FONT_D = ("Segoe UI", 18, "bold")     # D-42 큰 글씨
+FONT_TITLE = ("Segoe UI", 11, "bold")
+FONT_HEAD = ("Segoe UI", 11, "bold")
+
+MIN_W, MIN_H = 340, 420
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+# ---------------------------------------------------------------------------
+# 날짜 계산 (순수 함수)
+# ---------------------------------------------------------------------------
+
+def days_until(date_str, now=None):
+    """"YYYY-MM-DD" 날짜까지 남은 일수를 int 로 반환한다.
+
+    - 오늘이면 0, 지나면 음수
+    - now 에 date 또는 datetime 을 주면 그 날짜 기준 (테스트 용이)
+    - 잘못된 형식/존재하지 않는 날짜(예: 2023-02-29)는 ValueError
+    """
+    if not isinstance(date_str, str) or not _DATE_RE.match(date_str):
+        raise ValueError(f"날짜는 YYYY-MM-DD 형식이어야 합니다: {date_str!r}")
+    y, m, d = map(int, date_str.split("-"))
+    target = date(y, m, d)            # 2023-02-29 등 → ValueError
+    if now is None:
+        today = date.today()
+    elif isinstance(now, datetime):
+        today = now.date()
+    elif isinstance(now, date):
+        today = now
+    else:
+        raise ValueError(f"now 는 date/datetime 이어야 합니다: {now!r}")
+    return (target - today).days
+
+
+def dday_text(days):
+    """남은 일수를 표시 문자열로: 42→'D-42', 0→'D-Day', -3→'D+3'."""
+    if days is None:
+        return "—"
+    if days > 0:
+        return f"D-{days}"
+    if days == 0:
+        return "D-Day"
+    return f"D+{-days}"
+
+
+# ---------------------------------------------------------------------------
+# 리사이저 폴백 (resize.py 를 못 쓰는 환경에서도 우하단 크기 조절이 되게)
+# ---------------------------------------------------------------------------
+
+class _FallbackResizer:
+    """resize.Resizer 의 최소 구현 — 우하단(SE) 드래그만 지원."""
+
+    def __init__(self, win, on_end=None, min_w=120, min_h=80, **_kw):
+        self.win = win
+        self.on_end = on_end
+        self.min_w, self.min_h = min_w, min_h
+        self.active = False
+        self._sx = self._sy = self._sw = self._sh = 0
+        win.bind_all("<B1-Motion>", self._motion, add="+")
+        win.bind_all("<ButtonRelease-1>", self._release, add="+")
+
+    def start(self, _zone, event):
+        self._sx, self._sy = event.x_root, event.y_root
+        self._sw, self._sh = self.win.winfo_width(), self.win.winfo_height()
+        self.active = True
+
+    def _motion(self, e):
+        if not self.active:
+            return
+        try:
+            w = max(self.min_w, self._sw + e.x_root - self._sx)
+            h = max(self.min_h, self._sh + e.y_root - self._sy)
+            self.win.geometry(f"{int(w)}x{int(h)}")
+        except tk.TclError:
+            self.active = False
+
+    def _release(self, _e):
+        if not self.active:
+            return
+        self.active = False
+        if self.on_end is not None:
+            try:
+                self.on_end(self.win.winfo_width(), self.win.winfo_height())
+            except tk.TclError:
+                pass
+
+
+def _fallback_strips(_win, _resizer, _bg):
+    return []
+
+
+try:
+    from resize import Resizer, add_note_strips   # noqa: F401  (앱 패키지 내)
+except Exception:                                  # 단독 실행/폴백
+    Resizer = _FallbackResizer
+    add_note_strips = _fallback_strips
+
+
+# ---------------------------------------------------------------------------
+# D-Day 저장소 (ddays.json)
+# ---------------------------------------------------------------------------
+
+class DDayStore:
+    """항목: {"id": str, "title": str, "date": "YYYY-MM-DD", "color": str?}
+    리스트 순서를 그대로 보존한다."""
+
+    def __init__(self, path=None):
+        self.path = path or DATA_PATH
+        self.items = []
+        self._load()
+
+    def _load(self):
+        data = None
+        for path in (self.path, self.path + ".bak"):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                break
+            except Exception:
+                continue
+        self.items = [it for it in (data or {}).get("ddays", [])
+                      if isinstance(it, dict) and it.get("id")]
+        # 불러오기에 성공하면 백업본을 남겨 둔다 (파일 손상에 대비)
+        if data is not None:
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                with open(self.path + ".bak", "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+
+    def save(self):
+        """원자적 저장 — 저장 도중 전원이 나가도 파일이 깨지지 않는다.
+        같은 내용을 .bak 에도 남겨 둬서 파일이 깨져도 복구할 수 있다."""
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            payload = json.dumps({"ddays": self.items},
+                                 ensure_ascii=False, indent=2)
+            for target in (self.path, self.path + ".bak"):
+                tmp = target + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, target)
+        except Exception:
+            pass
+
+    def add(self, title, date_str, color=None):
+        item = {"id": uuid.uuid4().hex[:12], "title": title, "date": date_str}
+        if color:
+            item["color"] = color
+        self.items.append(item)       # 순서 보존: 뒤에 추가
+        self.save()
+        return item
+
+    def get(self, item_id):
+        return next((it for it in self.items if it.get("id") == item_id), None)
+
+    def remove(self, item_id):
+        self.items = [it for it in self.items if it.get("id") != item_id]
+        self.save()
+
+
+# ---------------------------------------------------------------------------
+# D-Day 관리 창
+# ---------------------------------------------------------------------------
+
+class DdayWindow(tk.Toplevel):
+    """제목 "D-Day" 의 관리 창.
+
+    - 상단: 제목 입력 + 날짜 입력(자동 하이픈) + 추가 버튼
+    - 목록: D-N 큰 글씨 + 제목 + 날짜 + 삭제(✕, 확인)
+    - 헤더 드래그로 이동, 우하단 grip 로 크기 조절
+    - 닫기 = 저장 후 진짜 닫기 (숨김 아님)
+    """
+
+    def __init__(self, master=None, store=None, confirm=None):
+        super().__init__(master)
+        self.store = store if store is not None else DDayStore()
+        # 삭제 확인 콜백 — 기본은 yes/no 확인창 (테스트에서 주입 가능)
+        self._confirm = confirm if confirm is not None else messagebox.askyesno
+        self._rows = []               # (item_id, dday_label) — 날짜 갱신용
+
+        self.title("D-Day")
+        self.configure(bg=WIN_BG)
+        self.geometry("360x460")
+        self.minsize(MIN_W, MIN_H)
+
+        # -- 헤더 (드래그 이동) -------------------------------------------
+        self.header = tk.Frame(self, bg=HEADER_BG, height=36)
+        self.header.pack(fill="x")
+        self.header.pack_propagate(False)
+        head_lbl = tk.Label(self.header, text="D-Day", bg=HEADER_BG,
+                            fg=TEXT, font=FONT_HEAD, padx=10)
+        head_lbl.pack(side="left", fill="y")
+        for w in (self.header, head_lbl):
+            w.bind("<Button-1>", self._drag_start)
+            w.bind("<B1-Motion>", self._drag_move)
+
+        # -- 입력 행: 제목 + 날짜 + 추가 ---------------------------------
+        top = tk.Frame(self, bg=WIN_BG, padx=8, pady=6)
+        top.pack(fill="x")
+        self.ent_title = tk.Entry(top, font=FONT, relief="solid", bd=1)
+        self.ent_title.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.ent_date = tk.Entry(top, font=FONT, width=11, relief="solid", bd=1)
+        self.ent_date.pack(side="left", padx=(0, 4))
+        self.ent_date.bind("<KeyRelease>", self._auto_hyphen)
+        btn_add = tk.Button(top, text="추가", font=FONT, command=self.add_from_input,
+                            relief="flat", bg=ACCENT, fg="white",
+                            activebackground="#1557b0", activeforeground="white",
+                            padx=10)
+        btn_add.pack(side="left")
+        self.ent_title.bind("<Return>", lambda e: self.add_from_input())
+        self.ent_date.bind("<Return>", lambda e: self.add_from_input())
+
+        # 상태 메시지 (입력 오류 안내 — 모달 없이)
+        self.status = tk.Label(self, text="", bg=WIN_BG, fg=TODAY,
+                               font=("Segoe UI", 9), anchor="w", padx=10)
+        self.status.pack(fill="x")
+
+        # -- 목록 (스크롤) ------------------------------------------------
+        body = tk.Frame(self, bg=LIST_BG)
+        body.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(body, bg=LIST_BG, highlightthickness=0)
+        vsb = tk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=vsb.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.listframe = tk.Frame(self.canvas, bg=LIST_BG)
+        self._listwin = self.canvas.create_window((0, 0), window=self.listframe,
+                                                  anchor="nw")
+        self.listframe.bind(
+            "<Configure>",
+            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind(
+            "<Configure>",
+            lambda e: self.canvas.itemconfigure(self._listwin, width=e.width))
+        self.bind("<MouseWheel>", self._on_wheel)
+
+        # -- 우하단 grip (크기 조절) -------------------------------------
+        self.grip = tk.Label(self, text="◢", bg=WIN_BG, fg=MUTE,
+                             font=("Segoe UI", 8), cursor="size_nw_se")
+        self.grip.place(relx=1.0, rely=1.0, anchor="se")
+        self.grip.bind("<Button-1>", lambda e: self._resizer.start("se", e))
+        self._resizer = Resizer(self, min_w=MIN_W, min_h=MIN_H)
+        self._strips = add_note_strips(self, self._resizer, WIN_BG)
+        self.grip.lift()
+
+        # -- 닫기 = 저장 후 진짜 닫기 ------------------------------------
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self.rebuild()
+
+    # -- 날짜 입력 자동 하이픈 ("20270107" → "2027-01-07") ----------------
+    def _auto_hyphen(self, _event=None):
+        raw = self.ent_date.get()
+        digits = "".join(c for c in raw if c.isdigit())[:8]
+        out = digits[:4]
+        if len(digits) > 4:
+            out += "-" + digits[4:6]
+        if len(digits) > 6:
+            out += "-" + digits[6:8]
+        if out != raw:
+            self.ent_date.delete(0, tk.END)
+            self.ent_date.insert(0, out)
+
+    def _norm_date(self):
+        """입력값을 YYYY-MM-DD 로 정규화. 못 만들면 None."""
+        self._auto_hyphen()
+        s = self.ent_date.get().strip()
+        return s if _DATE_RE.match(s) else None
+
+    # -- 추가 / 삭제 (즉시 자동 저장) ------------------------------------
+    def add_from_input(self):
+        title = self.ent_title.get().strip()
+        date_str = self._norm_date()
+        if not title:
+            self._set_status("제목을 입력하세요")
+            return None
+        if not date_str:
+            self._set_status("날짜는 2027-01-07 형식으로 입력하세요")
+            return None
+        try:
+            y, m, d = map(int, date_str.split("-"))
+            date(y, m, d)
+        except ValueError:
+            self._set_status("존재하지 않는 날짜입니다")
+            return None
+        item = self.store.add(title, date_str)   # 저장 즉시 반영
+        self.ent_title.delete(0, tk.END)
+        self.ent_date.delete(0, tk.END)
+        self._set_status("")
+        self.rebuild()
+        self.ent_title.focus_set()
+        return item
+
+    def delete_item(self, item_id):
+        item = self.store.get(item_id)
+        if item is None:
+            return False
+        if not self._confirm("삭제 확인", f"'{item.get('title', '')}' 항목을 삭제할까요?"):
+            return False
+        self.store.remove(item_id)               # 저장 즉시 반영
+        self.rebuild()
+        return True
+
+    def _set_status(self, text):
+        self.status.configure(text=text)
+
+    # -- 목록 표시 --------------------------------------------------------
+    def rebuild(self):
+        for child in self.listframe.winfo_children():
+            child.destroy()
+        self._rows = []
+        if not self.store.items:
+            tk.Label(self.listframe, text="추가 버튼으로 D-Day 를 등록하세요",
+                     bg=LIST_BG, fg=MUTE, font=FONT, pady=20).pack(fill="x")
+            return
+        for i, item in enumerate(self.store.items):
+            self._make_row(i, item)
+
+    def _make_row(self, i, item):
+        bg = ROW_ALT if i % 2 else LIST_BG
+        row = tk.Frame(self.listframe, bg=bg, pady=6, padx=8)
+        row.pack(fill="x")
+
+        days = self._days_of(item)
+        dtext = dday_text(days)
+        dfill = TODAY if days == 0 else (PAST if (days is not None and days < 0) else ACCENT)
+        d_lbl = tk.Label(row, text=dtext, bg=bg, fg=dfill, font=FONT_D,
+                         width=7, anchor="w")
+        d_lbl.pack(side="left")
+        self._rows.append((item.get("id"), d_lbl, item.get("date")))
+
+        # 색상 강조 (선택 항목)
+        color = item.get("color")
+        if color:
+            tk.Frame(row, bg=color, width=4).pack(side="left", fill="y",
+                                                  padx=(0, 6))
+
+        mid = tk.Frame(row, bg=bg)
+        mid.pack(side="left", fill="x", expand=True)
+        tk.Label(mid, text=item.get("title", ""), bg=bg, fg=TEXT,
+                 font=FONT_TITLE, anchor="w").pack(fill="x")
+        tk.Label(mid, text=item.get("date", ""), bg=bg, fg=MUTE,
+                 font=("Segoe UI", 9), anchor="w").pack(fill="x")
+
+        x_lbl = tk.Label(row, text="✕", bg=bg, fg=MUTE,
+                         font=("Segoe UI", 11), cursor="hand2", padx=6)
+        x_lbl.pack(side="right")
+        x_lbl.bind("<Button-1>",
+                   lambda e, iid=item.get("id"): self.delete_item(iid))
+
+    def _days_of(self, item):
+        try:
+            return days_until(item.get("date"))
+        except ValueError:
+            return None
+
+    def refresh_days(self):
+        """표시 시점에 남은 일수를 다시 계산한다 (주기 타이머 없음)."""
+        for item_id, lbl, date_str in self._rows:
+            try:
+                days = days_until(date_str)
+            except ValueError:
+                days = None
+            bg = lbl.cget("background")
+            dfill = TODAY if days == 0 else (PAST if (days is not None and days < 0)
+                                             else ACCENT)
+            lbl.configure(text=dday_text(days), fg=dfill, bg=bg)
+
+    # -- 이동 / 크기 조절 / 스크롤 ---------------------------------------
+    def _drag_start(self, e):
+        self._dx = e.x_root - self.winfo_x()
+        self._dy = e.y_root - self.winfo_y()
+
+    def _drag_move(self, e):
+        self.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
+
+    def _on_wheel(self, e):
+        self.canvas.yview_scroll(int(-e.delta / 120), "units")
+
+    # -- 닫기: 숨김이 아니라 저장 후 진짜 닫기 ---------------------------
+    def _on_close(self):
+        self.store.save()
+        self.destroy()

@@ -176,18 +176,15 @@ class StickyNote(tk.Toplevel):
         self.geometry(f"{w}x{h}+{x}+{y}")
 
         # 상단바 (드래그 이동 · 더블클릭 축소 · 제목 입력 · 버튼들)
-        # — 배경(⠿) = 끌어서 이동 / 칸(테두리) = 제목 입력 임을 구분되게 표시
+        # — 빈 배경 = 끌어서 이동 / 칸(테두리) = 제목 입력 임을 구분되게 표시
         self.header = tk.Frame(self, bg=self.bg, cursor="fleur")
         self.header.pack(fill="x", padx=8, pady=(6, 2))
-        self.grip_lbl = tk.Label(self.header, text="⠿", bg=self.bg, fg=NOTE_MUTE,
-                                 font=("Segoe UI", 10), cursor="fleur")
-        self.grip_lbl.pack(side="left", padx=(0, 2))
         self.pin_lbl = tk.Label(self.header, text="📌", bg=self.bg,
-                                font=("Segoe UI", 9), cursor="fleur")
+                                font=("Segoe UI", 13), cursor="hand2")
         self.pin_lbl.pack(side="left")
         # 🎨 메모 색 팔레트 (메모마다 따로 바꿈)
         self.color_lbl = tk.Label(self.header, text="🎨", bg=self.bg,
-                                  font=("Segoe UI", 9), cursor="hand2")
+                                  font=("Segoe UI", 13), cursor="hand2")
         self.color_lbl.pack(side="left")
         self.color_lbl.bind("<Button-1>", self._open_palette)
         self.color_lbl.bind("<Enter>", lambda e: self.color_lbl.config(fg=NOTE_TEXT))
@@ -279,7 +276,7 @@ class StickyNote(tk.Toplevel):
         self.text.bind("<Control-v>", self._paste)
 
         # 상단바: 드래그 이동 / 더블클릭 축소 / 우클릭 메뉴
-        for item in (self.header, self.grip_lbl):
+        for item in (self.header,):
             item.bind("<Button-1>", self._drag_start)
             item.bind("<B1-Motion>", self._drag_move)
             item.bind("<ButtonRelease-1>", self._drag_end)
@@ -779,13 +776,18 @@ class NoteManager:
             self._circle = None
 
     def _circle_menu(self):
-        """동그라미 클릭 -> 모두 펼치기 + 제목별로 원하는 메모만 펼치기."""
+        """동그라미 클릭 -> 남은 메모 1개면 바로 펼치기, 2개 이상이면 선택 메뉴."""
         if self._circle is None:
+            return
+        timer_open = bool(getattr(self, "timer_state", None) and self.timer_state())
+        # 메모가 1개뿐이고 타이머도 안 접혀 있으면 → 바로 펼친다 (선택 불필요)
+        if len(self.collapsed) == 1 and not timer_open:
+            self.collapsed[0].restore()
             return
         m = tk.Menu(self.root, tearoff=0, bg="#fffbe0", fg=NOTE_TEXT,
                     activebackground=NOTE_BORDER, bd=0, font=("Segoe UI", 10))
         # 타이머가 접혀 있으면 여기서도 다시 켤 수 있게 (찾기 쉬우라고)
-        if getattr(self, "timer_state", None) and self.timer_state():
+        if timer_open:
             m.add_command(label="⏰ 타이머 보이기", command=self.show_timer)
             m.add_separator()
         if any(not w.pinned for w in self.windows) or any(not w.pinned for w in self.collapsed):

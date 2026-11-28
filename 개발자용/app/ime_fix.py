@@ -12,6 +12,9 @@ EnumThreadWindows(현재 스레드)만으로는 절대 잡히지 않는 것이
 이전 시도들의 실패 원인이었다.
 
 따라서 벨트와 멜빵으로 막는다:
+  0) TSF UIElement 가리기    — ITfUIElementSink 를 등록하고 BeginUIElement 에서
+     *pbShow=FALSE 를 돌려주면, IME 가 조합/후보 UI 를 아예 그리지 않는다
+     (Chrome 이 한글 조합창을 직접 그릴 때 쓰는 정석 API). 실패해도 안전.
   1) IMM 기본 조합창 끄기      — WM_IME_SETCONTEXT 스월 (기존 유지)
   2) 조합 시작 시 즉시 숨김    — 우리 스레드(EnumThreadWindows)는 물론
      전체 최상위 창(EnumWindows)까지 뒤져 IME 계열 창을 찾아 SW_HIDE.
@@ -38,6 +41,166 @@ DefSubclassProc(기본 동작)을 그대로 호출한다 — 절대 입력을 �
 import ctypes
 import os
 import time
+
+# ---------------------------------------------------------------------------
+# 0) TSF ITfUIElementSink — IME 가 조합/후보 UI 를 아예 그리지 않게 한다.
+#    (Win11 MS 한글 IME 는 TSF 기반 — 이 방식이 근본 해결책)
+#    GUID 출처: Windows SDK msctf.h / Wine msctf.idl (검증 완료)
+# ---------------------------------------------------------------------------
+CLSID_TF_ThreadManager = "{529A9E6B-6587-4F23-AB9E-9C7D683E3C50}"
+IID_IUnknown = "{00000000-0000-0000-C000-000000000046}"
+IID_ITfSource = "{4EA48A35-60AE-446F-8FD6-E6A8D82459F7}"
+IID_ITfUIElementSink = "{EA1EA136-19DF-11D7-A6D2-00065B84435C}"
+IID_ITfUIElementMgr = "{EA1EA135-19DF-11D7-A6D2-00065B84435C}"
+E_NOINTERFACE = 0x80004002
+
+_tsf_state = {"cookie": None, "keep": []}   # COM 객체 GC 방지 보관함
+
+
+class _TsfGuid(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+
+def _tsf_guid(s):
+    g = _TsfGuid()
+    ctypes.windll.ole32.CLSIDFromString(s, ctypes.byref(g))
+    return g
+
+
+def _tsf_vfunc(ptr, idx, restype, *argtypes):
+    """COM 객체 vtable 의 idx 번째 함수를 ctypes 콜러블로 만든다."""
+    vptr = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))
+    vtbl = ctypes.cast(vptr[0], ctypes.POINTER(ctypes.c_void_p))
+    proto = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+    return proto(vtbl[idx])
+
+
+def _tsf_install(log=None):
+    """ITfUIElementSink 등록 — 실패해도 조용히 None (입력에 영향 없음)."""
+    if _tsf_state["cookie"] is not None:
+        return _tsf_state["cookie"]
+    try:
+        ole32 = ctypes.windll.ole32
+        hr = ole32.CoInitializeEx(None, 0x2)      # COINIT_APARTMENTTHREADED
+        if hr not in (0, 1):                      # S_OK / S_FALSE
+            if log:
+                log("tsf CoInitializeEx hr=%x" % (hr & 0xFFFFFFFF))
+            return None
+
+        # --- 싱크 COM 객체 (vtable 6개: QI/AddRef/Release/Begin/Update/End) ---
+        GuidPtr = ctypes.POINTER(_TsfGuid)
+        QI = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, GuidPtr,
+                                ctypes.POINTER(ctypes.c_void_p))
+        AREF = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+        BEGIN = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_uint32,
+                                   ctypes.POINTER(ctypes.c_int))
+        UPD = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_uint32)
+        END = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_uint32)
+
+        iid_sink = _tsf_guid(IID_ITfUIElementSink)
+        iid_unk = _tsf_guid(IID_IUnknown)
+        refcnt = [1]
+
+        def _qi(this, riid, ppv):
+            try:
+                if riid and (ctypes.string_at(riid, 16) == ctypes.string_at(
+                        ctypes.byref(iid_unk), 16) or ctypes.string_at(riid, 16) ==
+                        ctypes.string_at(ctypes.byref(iid_sink), 16)):
+                    refcnt[0] += 1
+                    ppv[0] = this
+                    return 0
+            except Exception:
+                pass
+            ppv[0] = None
+            return E_NOINTERFACE
+
+        def _addref(this):
+            refcnt[0] += 1
+            return refcnt[0]
+
+        def _release(this):
+            refcnt[0] -= 1
+            return max(refcnt[0], 0)
+
+        def _begin(this, uid, pshow):
+            # *pbShow = FALSE → IME 가 이 UI 를 그리지 않는다 (흰 상자 제거 핵심)
+            try:
+                if pshow:
+                    pshow[0] = 0
+                if log:
+                    log("tsf BeginUIElement id=%d show=0" % uid)
+            except Exception:
+                pass
+            return 0
+
+        def _upd(this, uid):
+            return 0
+
+        def _end(this, uid):
+            return 0
+
+        cbs = [QI(_qi), AREF(_addref), AREF(_release),
+               BEGIN(_begin), UPD(_upd), END(_end)]
+        vtbl = (ctypes.c_void_p * 6)()
+        for i, cb in enumerate(cbs):
+            vtbl[i] = ctypes.cast(cb, ctypes.c_void_p)
+
+        class _SinkObj(ctypes.Structure):
+            _fields_ = [("vtbl", ctypes.c_void_p)]
+
+        sink = _SinkObj()
+        sink.vtbl = ctypes.addressof(vtbl)
+
+        # --- ThreadManager 생성 ---
+        punk = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(ctypes.byref(_tsf_guid(CLSID_TF_ThreadManager)),
+                                    None, 1,                                  # CLSCTX_INPROC_SERVER
+                                    ctypes.byref(_tsf_guid(IID_IUnknown)),
+                                    ctypes.byref(punk))
+        if hr != 0 or not punk.value:
+            if log:
+                log("tsf CoCreateInstance hr=%x" % (hr & 0xFFFFFFFF))
+            return None
+
+        # --- ITfSource 얻기: (1) ThreadMgr QI → (2) UIElementMgr QI 경유 ---
+        src = ctypes.c_void_p()
+        qi = _tsf_vfunc(punk, 0, ctypes.c_long, GuidPtr,
+                        ctypes.POINTER(ctypes.c_void_p))
+        hr = qi(punk, ctypes.byref(_tsf_guid(IID_ITfSource)), ctypes.byref(src))
+        if hr != 0:
+            mgr = ctypes.c_void_p()
+            hr2 = qi(punk, ctypes.byref(_tsf_guid(IID_ITfUIElementMgr)), ctypes.byref(mgr))
+            if hr2 == 0 and mgr.value:
+                qi2 = _tsf_vfunc(mgr, 0, ctypes.c_long, GuidPtr,
+                                 ctypes.POINTER(ctypes.c_void_p))
+                hr = qi2(mgr, ctypes.byref(_tsf_guid(IID_ITfSource)), ctypes.byref(src))
+                _tsf_state["keep"].append(mgr)
+        if hr != 0 or not src.value:
+            if log:
+                log("tsf ITfSource QI hr=%x" % (hr & 0xFFFFFFFF))
+            return None
+
+        # --- AdviseSink (ITfSource vtable 3번) ---
+        cookie = ctypes.c_uint32()
+        advise = _tsf_vfunc(src, 3, ctypes.c_long, GuidPtr, ctypes.c_void_p,
+                            ctypes.POINTER(ctypes.c_uint32))
+        hr = advise(src, ctypes.byref(iid_sink), ctypes.byref(sink),
+                    ctypes.byref(cookie))
+        if hr != 0:
+            if log:
+                log("tsf AdviseSink hr=%x" % (hr & 0xFFFFFFFF))
+            return None
+
+        _tsf_state["cookie"] = cookie.value
+        _tsf_state["keep"] += [vtbl, sink, cbs, punk, src, iid_sink, iid_unk]
+        if log:
+            log("tsf UIElementSink OK cookie=%d" % cookie.value)
+        return cookie.value
+    except Exception as ex:
+        if log:
+            log("tsf install fail: %r" % ex)
+        return None
 from ctypes import wintypes
 import tkinter as tk
 
@@ -543,6 +706,8 @@ class ImeComposer:
 def install(widget, bg, fg, font):
     """위젯에 한글 조합 미리보기 처리를 설치한다."""
     try:
+        log = (lambda m: _debug_log(m, 0)) if _debug_on() else None
+        _tsf_install(log)          # TSF UIElement 가리기 (프로세스당 1회, 실패해도 안전)
         return ImeComposer(widget, bg, fg, font)
     except Exception:
         return None
