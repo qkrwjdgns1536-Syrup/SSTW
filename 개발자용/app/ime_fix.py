@@ -354,11 +354,14 @@ def _debug_log(tag, self_hwnd=0):
                 owner = user32.GetWindow(hwnd, GW_OWNER)
                 tid, pid = _win_thread_pid(hwnd)
                 mark = " [IME]" if _is_ime_class(cls) else ""
+                r = wintypes.RECT()
+                user32.GetWindowRect(hwnd, ctypes.byref(r))
                 rows.append(
                     "  hwnd=0x%08X class=%-24s visible=%d owner=0x%08X "
-                    "tid=%d pid=%d%s" % (
+                    "tid=%d pid=%d rect=%dx%d@%d,%d%s" % (
                         int(hwnd or 0), '"%s"' % cls, vis,
-                        int(owner or 0), tid, pid, mark))
+                        int(owner or 0), tid, pid,
+                        r.right - r.left, r.bottom - r.top, r.left, r.top, mark))
             except Exception:
                 pass
             return True
@@ -366,6 +369,10 @@ def _debug_log(tag, self_hwnd=0):
         try:
             cb = ENUMPROC(_cb)
             user32.EnumWindows(cb, 0)
+            rows.append("  -- children of self_hwnd --")
+            if self_hwnd:
+                cb2 = ENUMPROC(_cb)
+                user32.EnumChildWindows(self_hwnd, cb2, 0)
         except Exception:
             pass
         fg = 0
@@ -506,16 +513,28 @@ class ImeComposer:
             try:
                 if not hwnd or hwnd == self.hwnd or hwnd == top:
                     return True
-                if not _is_ime_class(_class_name(hwnd)):
-                    return True
+                cls = _class_name(hwnd)
+                ime_like = _is_ime_class(cls)
                 if not user32.IsWindowVisible(hwnd):
                     return True
                 ours = self._is_our_window(hwnd, top)
-                if not ours:
-                    # (c) 우리 위젯 포그라운드 + 새로 나타난 IME 창만
+                if not ime_like:
+                    # IME 계열이 아닌 창: "조합 중 새로 나타난 작은 외부 창"만
+                    # (흰 상자가 IME 클래스가 아닐 수도 있어 — 벨트+멜빵)
+                    if ours:
+                        return True      # 우리 위젯 본체는 절대 안 건드림
+                    r = wintypes.RECT()
+                    user32.GetWindowRect(hwnd, ctypes.byref(r))
+                    small = (r.right - r.left) < 520 and (r.bottom - r.top) < 260
+                    new = fg_ok and hwnd not in snap and small
+                    if not (hwnd in self._ime_targets or new):
+                        return True
+                    if new and len(self._ime_targets) < 128:
+                        self._ime_targets.add(hwnd)
+                else:
                     known = hwnd in self._ime_targets
                     new = fg_ok and hwnd not in snap
-                    if not (known or new):
+                    if not (ours or known or new):
                         return True       # 다른 앱의 IME 창 → 절대 건드리지 않음
                     if new and len(self._ime_targets) < 128:
                         self._ime_targets.add(hwnd)
@@ -532,6 +551,10 @@ class ImeComposer:
             cb = ENUMPROC(_cb)   # 콜백 GC 방지: 호출 동안 참조 유지
             user32.EnumThreadWindows(kernel32.GetCurrentThreadId(), cb, 0)
             user32.EnumWindows(cb, 0)
+            # 우리 창의 자식창까지 — 조합창이 자식으로 붙는 경우가 있다
+            if top:
+                cb2 = ENUMPROC(_cb)
+                user32.EnumChildWindows(top, cb2, 0)
         except Exception:
             pass
 

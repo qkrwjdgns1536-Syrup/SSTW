@@ -127,7 +127,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 150
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
@@ -490,7 +490,7 @@ def run_update_check(root, cfg, status_cb=None, prompt=True):
         try:
             rel = updater.latest_release(cfg.get("update_token") or None)
             if not rel:
-                say("업데이트 확인 실패 — 인터넷 연결을 확인해 주세요")
+                say("업데이트 확인 실패 — 아직 공개된 새 버전이 없거나 인터넷이 안 되는 상태예요")
                 return
             if updater.version_tuple(rel["version"]) <= updater.version_tuple(APP_VERSION):
                 cfg.pop("update_available", None)
@@ -604,10 +604,9 @@ class Widget:
         self._line_cache = None
 
         self.buttons = {}
-        self._btn("collapse", "○", self.toggle_collapse, self.w - 188)
-        self._btn("memo", "📝", self.new_note, self.w - 156)
-        self._btn("dday", "📅", self.open_dday, self.w - 124)
-        self._btn("settings", "⚙", self.open_settings, self.w - 92)
+        # 상단바에는 ○ ⛶ ✕ 3개만 — 메모/D-Day/설정은 우클릭 메뉴로
+        # (D-Day 는 제목 옆 📅D-40 칩을 누르면 열림)
+        self._btn("collapse", "○", self.toggle_collapse, self.w - 92)
         self._btn("full", "⛶", self.open_fullscreen, self.w - 60)
         self._btn("close", "✕", self.quit_app, self.w - 28)
 
@@ -746,9 +745,9 @@ class Widget:
         self.canvas.coords(self.big, w // 2, int(h * 0.54))
         self.canvas.coords(self.pbar_bg, 20, h - 50, w - 20, h - 44)
         self.line_font.configure(size=max(8, min(14, int(h / 20))))
-        for key, x in (("collapse", w - 156), ("memo", w - 124), ("settings", w - 92),
-                       ("full", w - 60), ("close", w - 28)):
-            self.canvas.coords(self.buttons[key], x, 24)
+        for key, x in (("collapse", w - 92), ("full", w - 60), ("close", w - 28)):
+            if key in self.buttons:
+                self.canvas.coords(self.buttons[key], x, 24)
         self._line_cache = None
         self._last_pbar = ()
         self._last_bg = None
@@ -824,6 +823,12 @@ class Widget:
     def _update_error(self, msg):
         if msg and "실패" in msg:
             messagebox.showerror("업데이트", msg, parent=self.root)
+
+    def _fits_big(self, text, pre=""):
+        """큰 글씨(+ 접두어)가 위젯 폭에 들어가는지 — 좁으면 초를 뺀다."""
+        tw = self.big_font.measure(text)
+        pw = (self.pre_font.measure(pre) + 12) if pre else 0
+        return pw + tw <= self.w - 24
 
     def _nearest_dday(self):
         """가장 가까운 미래 D-Day 문구 (없으면 빈 문자열)."""
@@ -987,16 +992,22 @@ class Widget:
         if st["countdown"] is not None:
             # 일정 중에도 오늘 날짜를 함께 보여준다
             state_str, state_font = f"{fmt_date(now)} · {st['title']}", ("Segoe UI", 13, "bold")
-            big_str = fmt_countdown(st["countdown"])
+            cd = st["countdown"]
+            full = fmt_countdown(cd)
+            short = f"{cd // 3600}:{(cd % 3600) // 60:02d}" if cd >= 3600 else full
+            big_str = full if self._fits_big(full) else short
             big_fill = c["fg_alert"] if (warn or urgent) else c["accent"]
         else:
-            # 일정이 끝나면: 날짜(작게) + 현재 시각 시:분:초(크게)
+            # 일정이 끝나면: 날짜(작게) + 현재 시각 (위젯이 좁으면 초를 뺀다)
             state_str, state_font = fmt_date(now), ("Segoe UI", 11, "bold")
             if hour12:
                 big_pre = "오전" if now.hour < 12 else "오후"
-                big_str = f"{now.hour % 12 or 12}:{now.minute:02d}:{now.second:02d}"
+                full = f"{now.hour % 12 or 12}:{now.minute:02d}:{now.second:02d}"
+                short = f"{now.hour % 12 or 12}:{now.minute:02d}"
             else:
-                big_str = f"{now.hour:02d}:{now.minute:02d}:{now.second:02d}"
+                full = f"{now.hour:02d}:{now.minute:02d}:{now.second:02d}"
+                short = f"{now.hour:02d}:{now.minute:02d}"
+            big_str = full if self._fits_big(full, big_pre) else short
             big_fill = c["accent"]
         if (state_str, state_font) != self._last_state:
             self._last_state = (state_str, state_font)
@@ -1725,7 +1736,26 @@ class SettingsWindow(tk.Toplevel):
 # 메인
 # ---------------------------------------------------------------------------
 
+def _single_instance():
+    """이미 실행 중이면 기존 창을 앞으로 보내고 지금 인스턴스를 끝낸다 (중복 방지)."""
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW(None, False, "ScheduleTimerWidget_Singleton_Mutex_v1")
+        if k32.GetLastError() == 183:          # ERROR_ALREADY_EXISTS
+            u32 = ctypes.windll.user32
+            hwnd = u32.FindWindowW(None, APP_NAME)
+            if hwnd:
+                u32.ShowWindow(hwnd, 9)        # SW_RESTORE (최소화였으면 복원)
+                u32.SetForegroundWindow(hwnd)
+            sys.exit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+
+
 def main():
+    _single_instance()
     cfg = load_config()
     root = tk.Tk()
     root.title(APP_NAME)

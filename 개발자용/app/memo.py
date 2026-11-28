@@ -201,7 +201,7 @@ class StickyNote(tk.Toplevel):
         self.title_entry.bind("<Return>", lambda e: self.text.focus_set())
         self._btn(self.header, "✕", self.close)
         self._btn(self.header, "○", self.toggle_collapse)
-        self._btn(self.header, "＋", self.manager.new_note)
+        self._btn(self.header, "＋", lambda: self.manager.new_note(near=self))
 
         # 구분선: 상단바와 본문 사이 가는 선 (노트 테두리색, 색 변경 시 따라감)
         self.divider = tk.Frame(self, bg=self.border, height=1)
@@ -405,7 +405,7 @@ class StickyNote(tk.Toplevel):
         (콜라프즈 동그라미 색은 바꾸지 않는다)"""
         entry_bg = _mix(self.bg, "#ffffff", 0.5)
         self.configure(bg=self.bg, highlightbackground=self.border)
-        for w in (self.header, self.grip_lbl, self.pin_lbl, self.color_lbl,
+        for w in (self.header, self.pin_lbl, self.color_lbl,
                   self.body, self.text, self.grip):
             w.configure(bg=self.bg)
         for w in self._btns:
@@ -424,7 +424,7 @@ class StickyNote(tk.Toplevel):
     def _menu(self, e):
         menu = tk.Menu(self, tearoff=0, bg="#fffbe0", fg=NOTE_TEXT,
                        activebackground=NOTE_BORDER, bd=0, font=("Segoe UI", 10))
-        menu.add_command(label="새 메모", command=self.manager.new_note)
+        menu.add_command(label="새 메모", command=lambda: self.manager.new_note(near=self))
         menu.add_command(label="고정 해제 (항상 아래)" if self.pinned else "고정 (항상 위)",
                          command=self.toggle_pin)
         menu.add_command(label="이 메모 완전히 지우기", command=self.delete_permanently)
@@ -704,16 +704,27 @@ class NoteManager:
         for note in list(self.store.notes):
             self._open(note)
 
-    def new_note(self):
-        """새 포스트잇을 만든다."""
+    def new_note(self, near=None):
+        """새 포스트잇을 만든다 — near가 있으면 그 메모 근처에서, 없으면 화면 가운데."""
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         n = len(self.windows)
+        if near is not None:
+            try:
+                x = near.winfo_x() + 28
+                y = near.winfo_y() + 28
+            except Exception:
+                x, y = (sw - NOTE_W) // 2, (sh - NOTE_H) // 2
+        else:
+            x, y = (sw - NOTE_W) // 2 + (n % 5) * 28, (sh - NOTE_H) // 2 + (n % 5) * 28
+        # 화면 밖으로 나가지 않게 보정
+        x = max(8, min(x, sw - NOTE_W - 8))
+        y = max(8, min(y, sh - NOTE_H - 8))
         note = {
             "id": uuid.uuid4().hex[:12],
             "title": "",
             "text": "",
-            "x": (sw - NOTE_W) // 2 + (n % 5) * 28,
-            "y": (sh - NOTE_H) // 2 + (n % 5) * 28,
+            "x": x,
+            "y": y,
             "w": NOTE_W,
             "h": NOTE_H,
         }

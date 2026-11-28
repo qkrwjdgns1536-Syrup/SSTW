@@ -41,9 +41,12 @@ _INTERNET_FLAG_NO_UI = 0x00000200
 
 
 def _gh(args):
-    """gh CLI 호출 — 실패하거나 없으면 None."""
+    """gh CLI 호출 — 실패하거나 없으면 None.
+    (한글 출력이 깨지지 않도록 UTF-8 고정 — cp949 디코딩 오류로
+    업데이트 확인이 실패하던 근본 원인 수정)"""
     try:
         r = subprocess.run(["gh"] + args, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
                            creationflags=CREATE_NO_WINDOW, timeout=90)
         return r.stdout if r.returncode == 0 else None
     except Exception:
