@@ -127,7 +127,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 150
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
