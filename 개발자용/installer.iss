@@ -2,7 +2,7 @@
 ; 빌드: build.bat 또는 "ISCC installer.iss"
 
 #define MyAppName "시간표 타이머 위젯"
-#define MyAppVersion "1.8.0"
+#define MyAppVersion "1.9.0"
 #define MyAppPublisher "Schedule Timer Widget"
 #define MyAppExeName "ScheduleTimerWidget.exe"
 

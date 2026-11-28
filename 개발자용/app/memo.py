@@ -10,6 +10,7 @@
 - 축소: 상단바 더블클릭 또는 ○ 버튼 → 구석의 동그라미, 클릭하면 복원
 - Ctrl+Z(실행 취소) / Ctrl+Y(다시 실행) / Ctrl+C·X·V / Ctrl+A 지원
 - 구분선/스크롤바: 상단바 아래 가는 구분선 + 본문 오른쪽 세로 스크롤바
+  (스크롤이 필요할 때만 자동으로 나타나고, 아니면 숨김)
 - 메모 색: 상단바 🎨 — 메모마다 색 변경 (팔레트 6색, 저장은 선택키 "color")
 - 앱을 다시 실행하면 저장된 메모가 그대로 복원됨
 """
@@ -232,6 +233,11 @@ class StickyNote(tk.Toplevel):
         self._style_scrollbar()
         self.text.insert("1.0", note.get("text", ""))
         self.text.edit_modified(False)
+        # 스크롤바 자동 표시/숨김 — 이벤트 시점에만 판정 (주기 타이머 없음)
+        self._sb_shown = True
+        self.text.bind("<Configure>", lambda e: self._update_scrollbar())
+        self.text.bind("<KeyRelease>", lambda e: self._update_scrollbar())
+        self.after_idle(self._update_scrollbar)
 
         # 한글 조합 미리보기: 흰 상자 대신 메모 색상으로 표시
         import ime_fix
@@ -316,6 +322,31 @@ class StickyNote(tk.Toplevel):
             self.scrollbar.configure(
                 troughcolor=trough, background=self.border,
                 activebackground=_shade(self.border, 0.85))
+
+    def _update_scrollbar(self):
+        """스크롤이 필요할 때만 스크롤바를 보인다.
+
+        yview() 의 보임 범위가 전체(0.0~1.0)면 숨기고, 조금이라도
+        벗어나면 표시한다. 키 입력/<<Modified>>/크기 조절 같은 이벤트
+        시점에만 호출된다 — 주기 타이머 없음(가벼운 앱이 최우선)."""
+        try:
+            if not (self.text.winfo_exists() and self.scrollbar.winfo_exists()):
+                return
+            first, last = self.text.yview()
+            need = (first > 0.0) or (last < 1.0)   # 전체가 안 보이면 스크롤 필요
+            if need == self._sb_shown:
+                return
+            self._sb_shown = need
+            if need:
+                # before 로 pack 순서 맨 앞에 되돌려야 오른쪽에 제대로 붙는다
+                self.scrollbar.pack(side="right", fill="y", before=self.text)
+            else:
+                # 숨기면 본문(fill both)이 그 폭을 자연스럽게 차지함
+                self.scrollbar.pack_forget()
+            # 폭이 바뀌면 줄바꿈도 바뀐다 — 한 번만 재판정 (after_idle, 주기 아님)
+            self.after_idle(self._update_scrollbar)
+        except Exception:
+            pass
 
     def _open_palette(self, _e=None):
         """🎨 — 메모 옆/아래에 색 팔레트 팝업을 띄운다 (클릭 즉시 적용 + 저장)."""
@@ -459,6 +490,7 @@ class StickyNote(tk.Toplevel):
     def _resize_end(self, w=None, h=None):
         self.note["w"] = w or self.winfo_width()
         self.note["h"] = h or self.winfo_height()
+        self._update_scrollbar()       # 크기 변경 후 스크롤 필요 여부 재판정
         self.manager.store.save()
 
     # -- 축소 / 복원 -------------------------------------------------------
@@ -484,6 +516,7 @@ class StickyNote(tk.Toplevel):
         if self.text.edit_modified():
             self.text.edit_modified(False)
             self.manager.dirty = True
+            self._update_scrollbar()   # 글자 수가 변하면 스크롤 필요 여부도 변함
             if self._save_job is not None:
                 self.after_cancel(self._save_job)
             self._save_job = self.after(300, self.save_now)

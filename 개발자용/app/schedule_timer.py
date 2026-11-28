@@ -123,7 +123,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 150
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
@@ -300,6 +300,45 @@ def group_for_today(groups, weekday):
 # 현재 상태 계산
 # ---------------------------------------------------------------------------
 
+def _to12(hhmm):
+    """'HH:MM' → ('H:MM', '오전'|'오후') — 시간표 입력용 12시간 표시."""
+    try:
+        h, m = (int(x) for x in str(hhmm).split(":")[:2])
+    except Exception:
+        return str(hhmm), "오전"
+    return f"{h % 12 or 12}:{m:02d}", ("오전" if h < 12 else "오후")
+
+
+def _to24(val, ampm):
+    """('4:30', '오후') → '16:30' — 저장용 24시간 표시."""
+    try:
+        digits = re.sub(r"\D", "", str(val))[:4]
+        if len(digits) >= 3:
+            h, m = int(digits[:-2]), int(digits[-2:])
+        elif digits:
+            h, m = int(digits), 0
+        else:
+            return ""
+        if ampm == "오후" and h != 12:
+            h += 12
+        if ampm == "오전" and h == 12:
+            h = 0
+        return f"{h:02d}:{m:02d}"
+    except Exception:
+        return str(val)
+
+
+_font_cache = {}
+
+
+def _measure(text, font_tuple):
+    """폰트 튜플로 텍스트 폭 측정 (Font 객체 재사용)."""
+    f = _font_cache.get(font_tuple)
+    if f is None:
+        f = _font_cache[font_tuple] = tkfont.Font(font=font_tuple)
+    return f.measure(text)
+
+
 def compute_status(blocks, now_min, now_sec, today_active=True, hour12=False):
     """now_min: 자정 기준 분, now_sec: 초. 상태 dict 반환."""
     sec_of_day = now_min * 60 + now_sec
@@ -436,7 +475,8 @@ def run_update_check(root, cfg, status_cb=None):
         try:
             rel = updater.latest_release(cfg.get("update_token") or None)
             if not rel:
-                say("업데이트 서버에 연결할 수 없어요")
+                say("업데이트 확인 실패 — 비공개 저장소라 인증이 필요할 수 있어요. "
+                    "GitHub 토큰 등록 또는 gh 로그인을 확인해 주세요")
                 return
             if updater.version_tuple(rel["version"]) <= updater.version_tuple(APP_VERSION):
                 say(f"최신 버전이에요 (v{APP_VERSION})")
@@ -500,8 +540,12 @@ class Widget:
         self.state_text = self.canvas.create_text(20, 52, text="", anchor="w",
                                                   fill=c["fg"], font=("Segoe UI", 13, "bold"))
         self.big_font = tkfont.Font(family="Segoe UI", size=38, weight="bold")
-        self.big = self.canvas.create_text(20, 98, text="--:--", anchor="w",
+        self.big = self.canvas.create_text(20, 98, text="--:--", anchor="center",
                                            fill=c["accent"], font=self.big_font)
+        # 오전/오후 접두어는 큰 글씨보다 훨씬 작게 별도 표시한다
+        self.pre_font = tkfont.Font(family="Segoe UI", size=14, weight="bold")
+        self.big_prefix = self.canvas.create_text(0, 98, text="", anchor="center",
+                                                  fill=c["accent"], font=self.pre_font)
         self.pbar_bg = self.canvas.create_rectangle(20, self.h - 50, self.w - 20, self.h - 44, fill=c["track"], outline="")
         self.pbar = self.canvas.create_rectangle(20, self.h - 50, 20, self.h - 44, fill=c["accent"], outline="")
         self.line_font = tkfont.Font(family="Segoe UI", size=9)
@@ -625,7 +669,8 @@ class Widget:
         self.canvas.config(width=w, height=h)
         self.canvas.delete(self.rect)
         self.rect = self._rounded_rect(1, 1, w - 2, h - 2, 18,
-                                      fill=self.scheme["bg"], outline=self.scheme["track"], width=1)
+                                      fill=getattr(self, "_cur_bg", self.scheme["bg"]),
+                                      outline=self.scheme["track"], width=1)
         self.canvas.tag_lower(self.rect)   # 배경은 항상 맨 아래로 (다시 그려도 글씨를 덮지 않게)
         self.canvas.coords(self.pin_btn, 22, 24)
         max_px = max(40, w - 44 - 168)
@@ -639,7 +684,7 @@ class Widget:
         self.canvas.coords(self.title, 44, 24)
         self.canvas.coords(self.state_text, 20, 52)
         self.big_font.configure(size=max(28, min(100, int(h * 0.30))))
-        self.canvas.coords(self.big, 20, int(h * 0.54))
+        self.canvas.coords(self.big, w // 2, int(h * 0.54))
         self.canvas.coords(self.pbar_bg, 20, h - 50, w - 20, h - 44)
         self.line_font.configure(size=max(8, min(14, int(h / 20))))
         for key, x in (("collapse", w - 156), ("memo", w - 124), ("settings", w - 92),
@@ -648,9 +693,12 @@ class Widget:
         self._line_cache = None
         self._last_pbar = ()
         self._last_bg = None
-        for i in self._line_items:
-            self.canvas.delete(i)
-        self._line_items = []
+        self._last_state = None
+        self._last_big = None
+        self._last_state_key = None
+        # 줄 항목은 지우지 않고, 다음 렌더가 새 위치로 다시 그리게 한다
+        # (크기 조절 중 글씨가 사라졌다 나타나는 현상 방지) — 즉시 재렌더
+        self._render()
 
     def _restore_pos(self):
         pos = self.cfg.get("pos")
@@ -791,7 +839,8 @@ class Widget:
         self.root.destroy()
 
     # -- 업데이트 ---------------------------------------------------------
-    def tick(self):
+    def _render(self):
+        """1회 렌더 — 값이 안 바뀐 요소는 다시 그리지 않는다 (전력 절약)."""
         now = datetime.now()
         group = group_for_today(self.cfg.get("groups", []), now.weekday())
         try:
@@ -816,6 +865,7 @@ class Widget:
                 bg = c["warn"]
         if bg != self._last_bg:          # 전력 절약: 변하지 않으면 다시 그리지 않음
             self._last_bg = bg
+            self._cur_bg = bg
             self.canvas.itemconfig(self.rect, fill=bg)
 
         # 알림음 (상태 전환 시 1회)
@@ -823,21 +873,35 @@ class Widget:
             self._beep(660, 160)
         self._last_warn = warn or urgent
 
+        big_pre = ""
         if st["countdown"] is not None:
-            state_str, state_font = st["title"], ("Segoe UI", 13, "bold")
+            # 일정 중에도 오늘 날짜를 함께 보여준다
+            state_str, state_font = f"{fmt_date(now)} · {st['title']}", ("Segoe UI", 13, "bold")
             big_str = fmt_countdown(st["countdown"])
             big_fill = c["fg_alert"] if (warn or urgent) else c["accent"]
         else:
             # 일정이 끝나면: 날짜(작게) + 현재 시각 시:분:초(크게)
             state_str, state_font = fmt_date(now), ("Segoe UI", 11, "bold")
-            big_str = fmt_time(now.hour, now.minute, now.second, hour12)
+            if hour12:
+                big_pre = "오전" if now.hour < 12 else "오후"
+                big_str = f"{now.hour % 12 or 12}:{now.minute:02d}:{now.second:02d}"
+            else:
+                big_str = f"{now.hour:02d}:{now.minute:02d}:{now.second:02d}"
             big_fill = c["accent"]
         if (state_str, state_font) != self._last_state:
             self._last_state = (state_str, state_font)
-            self.canvas.itemconfig(self.state_text, text=state_str, font=state_font)
-        if (big_str, big_fill) != self._last_big:
-            self._last_big = (big_str, big_fill)
+            # 폭이 좁으면 말줄임표로 줄인다
+            t = state_str
+            max_px = self.w - 40
+            if _measure(t, state_font) > max_px:
+                while t and _measure(t + "…", state_font) > max_px:
+                    t = t[:-1]
+                t += "…"
+            self.canvas.itemconfig(self.state_text, text=t, font=state_font)
+        if (big_pre, big_str, big_fill) != self._last_big:
+            self._last_big = (big_pre, big_str, big_fill)
             self.canvas.itemconfig(self.big, text=big_str, fill=big_fill)
+            self._place_big(big_pre, big_fill)
         # 하루 진행 막대 (출근~퇴근) — 값이 안 바뀌면 다시 그리지 않음
         dp = day_progress(blocks, sec_of_day)
         day_label = f"일한 {fmt_hm_dur(dp['worked'])} · 남은 {fmt_hm_dur(dp['left'])}" if dp else ""
@@ -862,7 +926,7 @@ class Widget:
                 self.canvas.itemconfig(self.pbar_bg, state="hidden")
                 self.canvas.itemconfig(self.pbar, state="hidden")
 
-        if self.fullscreen is not None and self.fullscreen.winfo_exists():
+        if getattr(self, "fullscreen", None) is not None and self.fullscreen.winfo_exists():
             self.fullscreen.update(st)
 
         # 고정 해제 창은 항상 맨 아래에 유지 (4초마다 강제 — 자주 하면 전력 낭비)
@@ -879,7 +943,26 @@ class Widget:
             self._hotkey_latched = False
 
         # 전력 절약: 평소 1초마다 갱신, 동그라미로 접혀 있으면 4초마다
-        self.root.after(4000 if self._circle is not None else 1000, self.tick)
+    def tick(self):
+        """1초 주기(축소 동그라미 4초) — 렌더 후 다음 틱을 예약한다."""
+        self._render()
+        self.root.after(4000 if getattr(self, "_circle", None) is not None else 1000, self.tick)
+
+    def _place_big(self, pre, fill):
+        """큰 글씨와 오전/오후 접두어(작은 글씨)를 가운데 정렬로 배치한다."""
+        y = int(self.h * 0.54)
+        tw = self.big_font.measure(self.canvas.itemcget(self.big, "text"))
+        if pre:
+            self.pre_font.configure(size=max(10, int(int(self.big_font.cget("size")) * 0.38)))
+            pw = self.pre_font.measure(pre)
+            total = pw + 12 + tw
+            x0 = (self.w - total) / 2
+            self.canvas.itemconfig(self.big_prefix, text=pre, fill=fill)
+            self.canvas.coords(self.big_prefix, x0 + pw / 2, y)
+            self.canvas.coords(self.big, x0 + pw + 12 + tw / 2, y)
+        else:
+            self.canvas.itemconfig(self.big_prefix, text="")
+            self.canvas.coords(self.big, self.w / 2, y)
 
     def _render_line(self, spans, mode, day_label=""):
         """줄글 + 시각 강조색으로 하단 줄 렌더링 (오른쪽 끝에 하루 진행 글씨)."""
@@ -932,9 +1015,14 @@ class Fullscreen(tk.Toplevel):
         self.title_lbl = tk.Label(self, text="", fg=c["muted"], bg=bg,
                                   font=("Segoe UI", 24, "bold"))
         self.title_lbl.pack(pady=(sh // 6, 10))
-        self.big_lbl = tk.Label(self, text="--:--", fg=c["accent"], bg=bg,
+        big_row = tk.Frame(self, bg=bg)
+        big_row.pack()
+        self.pre_lbl = tk.Label(big_row, text="", fg=c["accent"], bg=bg,
+                                font=("Segoe UI", 52, "bold"))
+        self.pre_lbl.pack(side="left", padx=(0, 18))
+        self.big_lbl = tk.Label(big_row, text="--:--", fg=c["accent"], bg=bg,
                                 font=("Segoe UI", 150, "bold"))
-        self.big_lbl.pack()
+        self.big_lbl.pack(side="left")
         self.line_font = tkfont.Font(family="Segoe UI", size=18)
         self._line_items = []
         self._line_cache = None
@@ -954,11 +1042,14 @@ class Fullscreen(tk.Toplevel):
         hour12 = bool(self.widget.cfg.get("hour12", False))
         if st["countdown"] is not None:
             self.title_lbl.config(text=st["title"], font=("Segoe UI", 24, "bold"))
+            self.pre_lbl.config(text="")
             self.big_lbl.config(text=fmt_countdown(st["countdown"]))
         else:
             now = datetime.now()
             self.title_lbl.config(text=fmt_date(now), font=("Segoe UI", 20, "bold"))
-            self.big_lbl.config(text=fmt_time(now.hour, now.minute, now.second, hour12))
+            self.pre_lbl.config(text=("오전" if now.hour < 12 else "오후") if hour12 else "")
+            h12 = (now.hour % 12 or 12) if hour12 else now.hour
+            self.big_lbl.config(text=f"{h12}:{now.minute:02d}:{now.second:02d}")
         bg, mode = c["fs_bg"], "normal"
         if st["state"] == "in" and st["countdown"] is not None:
             if st["countdown"] <= 60:
@@ -1069,6 +1160,7 @@ class SettingsWindow(tk.Toplevel):
         tk.Button(grow, text="＋ 새 그룹", command=self.add_group, bd=0).pack(side="left", padx=2)
         tk.Button(grow, text="이름 바꾸기", command=self.rename_group, bd=0).pack(side="left", padx=2)
         tk.Button(grow, text="그룹 삭제", command=self.del_group, bd=0, fg="#b03a3a").pack(side="left", padx=2)
+        tk.Button(grow, text="모두 삭제", command=self.clear_all_groups, bd=0, fg="#b03a3a").pack(side="left", padx=2)
         self._refresh_combo()
 
         # -- 이 시간표가 쓰이는 요일 --
@@ -1111,7 +1203,11 @@ class SettingsWindow(tk.Toplevel):
 
     def _collect_rows(self):
         rows = []
-        for _, e_name, e_start, e_end in self.row_entries:
+        hour12 = bool(self.widget.cfg.get("hour12", False))
+        for ent in self.row_entries:
+            _, e_name, e_start, e_end = ent[:4]
+            ampm_s = ent[4] if len(ent) > 4 else None
+            ampm_e = ent[5] if len(ent) > 5 else None
             name = e_name.get().strip()
             s = e_start.get().strip()
             e = e_end.get().strip()
@@ -1119,6 +1215,9 @@ class SettingsWindow(tk.Toplevel):
                 continue
             if not s and not e:
                 continue
+            if hour12 and ampm_s is not None:
+                s = _to24(s, ampm_s.get())
+                e = _to24(e, ampm_e.get())
             rows.append({"name": name or "일정", "start": s, "end": e})
         return rows
 
@@ -1166,7 +1265,21 @@ class SettingsWindow(tk.Toplevel):
         if not messagebox.askyesno("그룹 삭제", f"'{g.get('name', '')}' 시간표를 삭제할까요?", parent=self):
             return
         self.groups.pop(self.group_idx)
+        # 화면에 남은 구 그룹의 행이 다음 그룹에 덮어쓰이는 치명적 버그 방지 —
+        # collect 하기 전에 행 잔류를 없앤다
+        self.row_entries = []
         self._load_group(min(self.group_idx, len(self.groups) - 1))
+
+    def clear_all_groups(self):
+        """모든 시간표를 한 번에 삭제한다 (빈 시간표 1개를 새로 만든다)."""
+        if not messagebox.askyesno("모두 삭제",
+                                   "모든 시간표를 삭제할까요?\n(빈 시간표 1개가 새로 만들어져요)",
+                                   parent=self):
+            return
+        self.groups = [{"name": "새 시간표 1", "days": [], "blocks": []}]
+        self.row_entries = []
+        self.group_idx = 0
+        self._load_group(0)
 
     def _rebuild_rows(self):
         for child in self.rows_frame.winfo_children():
@@ -1181,15 +1294,53 @@ class SettingsWindow(tk.Toplevel):
         e_name = tk.Entry(row, width=24, font=("Segoe UI", 10))
         e_name.insert(0, name)
         e_name.pack(side="left", padx=4)
-        e_start = tk.Entry(row, width=10, font=("Segoe UI", 10))
-        e_start.insert(0, start)
+        hour12 = bool(self.widget.cfg.get("hour12", False))
+        v_s, a_s = _to12(start) if (hour12 and start) else (start, "오전")
+        v_e, a_e = _to12(end) if (hour12 and end) else (end, "오전")
+        e_start = tk.Entry(row, width=7, font=("Segoe UI", 10))
+        e_start.insert(0, v_s)
         e_start.pack(side="left", padx=4)
-        e_end = tk.Entry(row, width=10, font=("Segoe UI", 10))
-        e_end.insert(0, end)
+        ampm_s = ampm_e = None
+        if hour12:
+            ampm_s = ttk.Combobox(row, values=["오전", "오후"], width=4, state="readonly",
+                                  font=("Segoe UI", 9))
+            ampm_s.set(a_s)
+            ampm_s.pack(side="left", padx=(0, 4))
+        e_end = tk.Entry(row, width=7, font=("Segoe UI", 10))
+        e_end.insert(0, v_e)
         e_end.pack(side="left", padx=4)
+        if hour12:
+            ampm_e = ttk.Combobox(row, values=["오전", "오후"], width=4, state="readonly",
+                                  font=("Segoe UI", 9))
+            ampm_e.set(a_e)
+            ampm_e.pack(side="left", padx=(0, 4))
         tk.Button(row, text="삭제", command=lambda: self._del_row(row),
                   fg="#b03a3a", bd=0).pack(side="left", padx=6)
-        self.row_entries.append((row, e_name, e_start, e_end))
+        # 자동 콜론: "1212" → "12:12" (타이핑/붙여넣기/포커스 아웃 시)
+        for e in (e_start, e_end):
+            e.bind("<KeyRelease>", self._auto_colon)
+            e.bind("<<Paste>>",
+                   lambda ev, w=e: self.after(10, lambda: self._auto_colon(None, w)))
+            e.bind("<FocusOut>", self._auto_colon)
+        self.row_entries.append((row, e_name, e_start, e_end, ampm_s, ampm_e))
+
+    def _auto_colon(self, e=None, widget=None):
+        """시각 입력 자동 콜론 — '1212' → '12:12', '930' → '9:30'."""
+        w = widget or getattr(e, "widget", None)
+        if w is None:
+            return
+        digits = re.sub(r"\D", "", w.get())[:4]
+        if not digits:
+            return
+        if len(digits) <= 2:
+            s = digits
+        elif len(digits) == 3:
+            s = digits[0] + ":" + digits[1:]
+        else:
+            s = digits[:2] + ":" + digits[2:]
+        if s != w.get():
+            w.delete(0, "end")
+            w.insert(0, s)
 
     def add_row(self):
         self._make_row("", "09:00", "09:50")
@@ -1308,7 +1459,8 @@ class SettingsWindow(tk.Toplevel):
         tk.Label(f, text="위젯 투명도", font=("Segoe UI", 11, "bold")).pack(anchor="w", padx=14, pady=(16, 4))
         self.alpha_var = tk.DoubleVar(value=float(self.widget.cfg.get("opacity", 0.97)))
         scale = tk.Scale(f, from_=0.5, to=1.0, resolution=0.01, orient="horizontal",
-                         variable=self.alpha_var, length=360)
+                         variable=self.alpha_var, length=360,
+                         command=self._alpha_live)
         scale.pack(anchor="w", padx=14)
 
         # -- 24시간제 ↔ 오전/오후 --
@@ -1363,7 +1515,8 @@ class SettingsWindow(tk.Toplevel):
         self.token_var = tk.StringVar(value=self.widget.cfg.get("update_token", ""))
         tk.Entry(tok_row, textvariable=self.token_var, width=28, show="*",
                  font=("Segoe UI", 9)).pack(side="left", padx=6)
-        tk.Label(f, text="※ gh 로그인된 PC에서는 토큰 없이도 업데이트돼요",
+        tk.Label(f, text="※ 비공개 GitHub 저장소에서 업데이트를 받으려면 인증이 필요해요. "
+                         "gh 로그인된 PC면 토큰 없이도 되고, 아니면 개인용 액세스 토큰을 넣으세요",
                  fg="#8a8f9e", font=("Segoe UI", 8)).pack(anchor="w", padx=14)
 
         tk.Label(f, text="위젯을 끌어서 바탕화면 원하는 위치에 놓을 수 있어요.\n"
@@ -1375,6 +1528,11 @@ class SettingsWindow(tk.Toplevel):
         now = datetime.now()
         self.time_preview.config(
             text=f"표시 예: {fmt_time(now.hour, now.minute, now.second, bool(self.hour12_var.get()))}")
+
+    def _alpha_live(self, _v=None):
+        """투명도 슬라이더 — 움직이는 즉시 실제 위젯에 반영한다 (색 조합과 동일)."""
+        self.widget.cfg["opacity"] = float(self.alpha_var.get())
+        self.widget.apply_transparency()
 
     def _apply_hour12(self):
         """시간 표시 방식 선택 → 저장하고 위젯 표시에 즉시 반영한다.
