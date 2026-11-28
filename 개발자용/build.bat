@@ -19,6 +19,8 @@ python -m PyInstaller --noconfirm --onefile --windowed ^
     --icon "%~dp0assets\icon.ico" ^
     --add-data "%~dp0assets\icon.ico;assets" ^
     --hidden-import memo --hidden-import collapse --hidden-import resize --hidden-import updater --hidden-import ime_fix ^
+    --exclude-module ssl --exclude-module _ssl --exclude-module hashlib --exclude-module _hashlib ^
+    --exclude-module unittest --exclude-module pydoc --exclude-module doctest ^
     --name ScheduleTimerWidget ^
     --distpath dist --workpath build --specpath build ^
     app\schedule_timer.py

@@ -3,6 +3,7 @@
 
 - Resizer: 창 가장자리(변/모서리)를 잡아끌어 크기를 조절 (인터넷 창처럼)
   드래그 중에는 bind_all 로 입력을 캡처해서 포인터가 영역을 벗어나도 계속 조절됨
+  keep_ratio=True 면 모서리 드래그도 가로:세로 비율을 유지하며 비례 확대/축소
 - force_bottom: 고정 해제된 창을 항상 맨 아래로 (Win32 SetWindowPos)
 """
 import ctypes
@@ -58,11 +59,16 @@ def key_down(vk):
 
 
 class Resizer:
-    def __init__(self, win, on_end=None, min_w=120, min_h=80, max_w=4000, max_h=3000):
+    def __init__(self, win, on_end=None, min_w=120, min_h=80, max_w=4000, max_h=3000,
+                 keep_ratio=False):
         self.win = win
         self.on_end = on_end
         self.min_w, self.min_h = min_w, min_h
         self.max_w, self.max_h = max_w, max_h
+        # keep_ratio=True: 모서리 존(nw/ne/sw/se) 드래그는 가로:세로 비율을
+        # 유지하며 비례 확대/축소 (위젯 창은 keep_ratio=True 사용 예정,
+        # 메모 StickyNote 는 False 로 자유 크기 유지)
+        self.keep_ratio = keep_ratio
         self.active = False
         self._zone = None
         self._sx = self._sy = 0
@@ -78,6 +84,22 @@ class Resizer:
         self._sw, self._sh = self.win.winfo_width(), self.win.winfo_height()
         self._gx, self._gy = self.win.winfo_rootx(), self.win.winfo_rooty()
         self.active = True
+
+    def _ratio_size(self, w, h):
+        """드래그 결과를 시작 시점의 가로:세로 비율에 맞는 크기로 환산한다.
+        드래그 델타 중 주축(변화가 더 큰 축) 기준으로 스케일을 계산하고,
+        최소/최대 크기 안에서도 비율이 깨지 않게 스케일 자체를 클램프한다."""
+        if self._sw <= 0 or self._sh <= 0:
+            return w, h
+        # 주축: 시작 크기 대비 변화량이 더 큰 축
+        if abs(w - self._sw) >= abs(h - self._sh):
+            scale = w / self._sw
+        else:
+            scale = h / self._sh
+        lo = max(self.min_w / self._sw, self.min_h / self._sh)
+        hi = min(self.max_w / self._sw, self.max_h / self._sh)
+        scale = max(lo, min(hi, scale))
+        return self._sw * scale, self._sh * scale
 
     def _motion(self, e):
         if not self.active:
@@ -95,6 +117,9 @@ class Resizer:
                 w = self._sw - dx
             if "n" in z:
                 h = self._sh - dy
+            if self.keep_ratio and len(z) == 2:
+                # 모서리 존: 비율 유지 (변 존 n/s/e/w 는 항상 자유 크기)
+                w, h = self._ratio_size(w, h)
             w = max(self.min_w, min(self.max_w, w))
             h = max(self.min_h, min(self.max_h, h))
             if "w" in z:
@@ -117,13 +142,16 @@ class Resizer:
 
 
 def add_note_strips(win, resizer, bg):
-    """창 가장자리에 크기 조절용 히트 프레임 8개를 얹는다 (배경색과 같아 안 보임)."""
+    """창 가장자리에 크기 조절용 히트 프레임 8개를 얹는다 (배경색과 같아 안 보임).
+    만든 프레임 목록을 반환한다 — 메모 색이 바뀌면 배경색을 다시 칠할 수 있다."""
     e = EDGE
+    strips = []
 
     def strip(zone, **pl):
         f = tk.Frame(win, bg=bg, cursor=CURSORS[zone])
         f.place(**pl)
         f.bind("<Button-1>", lambda ev, z=zone: resizer.start(z, ev))
+        strips.append(f)
         return f
 
     strip("n", relx=0, rely=0, relwidth=1, height=e)
@@ -134,3 +162,4 @@ def add_note_strips(win, resizer, bg):
     strip("ne", relx=1, rely=0, width=e, height=e, x=-e)
     strip("sw", relx=0, rely=1, width=e, height=e, y=-e)
     strip("se", relx=1, rely=1, width=e, height=e, x=-e, y=-e)
+    return strips

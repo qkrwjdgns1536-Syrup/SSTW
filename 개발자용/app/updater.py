@@ -11,12 +11,33 @@ import re
 import shutil
 import subprocess
 import sys
-import urllib.request
+import ctypes
+from ctypes import wintypes
 
 REPO = "qkrwjdgns1536-Syrup/ScheduleTimer"
 ASSET_NAME = "ScheduleTimerWidget.exe"
 API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 CREATE_NO_WINDOW = 0x08000000
+
+# ── HTTP: Windows 내장 WinINet 사용 ─────────────────────────────
+# 파이썬의 urllib/ssl 은 libcrypto+libssl(약 7MB) DLL 을 함께 들고 온다.
+# 가벼운 앱이 최우선이므로 HTTPS 는 Windows 자체 TLS(WinINet)에 맡기고
+# 이 DLL 들을 번들에서 아예 뺄 수 있게 한다.
+_wininet = ctypes.windll.wininet
+_wininet.InternetOpenA.restype = wintypes.HANDLE
+_wininet.InternetOpenA.argtypes = [wintypes.LPCSTR, wintypes.DWORD,
+                                   wintypes.LPCSTR, wintypes.LPCSTR, wintypes.DWORD]
+_wininet.InternetOpenUrlA.restype = wintypes.HANDLE
+_wininet.InternetOpenUrlA.argtypes = [wintypes.HANDLE, wintypes.LPCSTR,
+                                      wintypes.LPCSTR, wintypes.DWORD,
+                                      wintypes.DWORD, wintypes.DWORD]
+_wininet.InternetReadFile.argtypes = [wintypes.HANDLE, wintypes.LPVOID,
+                                      wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+_wininet.InternetCloseHandle.argtypes = [wintypes.HANDLE]
+_INTERNET_OPEN_TYPE_PRECONFIG = 0
+_INTERNET_FLAG_RELOAD = 0x80000000
+_INTERNET_FLAG_NO_CACHE_WRITE = 0x04000000
+_INTERNET_FLAG_NO_UI = 0x00000200
 
 
 def _gh(args):
@@ -30,21 +51,46 @@ def _gh(args):
 
 
 def _urlopen(url, token=None, accept=None, out_path=None):
-    req = urllib.request.Request(url)
-    req.add_header("User-Agent", "ScheduleTimerWidget")
-    if token:
-        req.add_header("Authorization", f"Bearer {token}")
+    """WinINet HTTP GET — 성공 시 본문 bytes (out_path 지정 시 파일로 저장)."""
+    headers = ""
     if accept:
-        req.add_header("Accept", accept)
-    resp = urllib.request.urlopen(req, timeout=120)
+        headers += f"Accept: {accept}\r\n"
+    if token:
+        headers += f"Authorization: Bearer {token}\r\n"
+    inet = _wininet.InternetOpenA(b"ScheduleTimerWidget", _INTERNET_OPEN_TYPE_PRECONFIG,
+                                  None, None, 0)
+    if not inet:
+        raise RuntimeError("InternetOpen failed")
     try:
-        if out_path:
-            with open(out_path, "wb") as f:
-                shutil.copyfileobj(resp, f)
-            return out_path
-        return resp.read()
+        hreq = _wininet.InternetOpenUrlA(
+            inet, url.encode(), headers.encode() or None, len(headers.encode()),
+            _INTERNET_FLAG_RELOAD | _INTERNET_FLAG_NO_CACHE_WRITE
+            | _INTERNET_FLAG_NO_UI, 0)
+        if not hreq:
+            raise RuntimeError("download failed: " + url)
+        try:
+            buf = ctypes.create_string_buffer(65536)
+            got = wintypes.DWORD()
+            chunks = []
+            sink = open(out_path, "wb") if out_path else None
+            try:
+                while True:
+                    ok = _wininet.InternetReadFile(hreq, buf, 65536, ctypes.byref(got))
+                    if not ok or got.value == 0:
+                        break
+                    data = buf.raw[:got.value]
+                    if sink is not None:
+                        sink.write(data)
+                    else:
+                        chunks.append(data)
+            finally:
+                if sink is not None:
+                    sink.close()
+            return out_path if out_path else b"".join(chunks)
+        finally:
+            _wininet.InternetCloseHandle(hreq)
     finally:
-        resp.close()
+        _wininet.InternetCloseHandle(inet)
 
 
 def version_tuple(v):

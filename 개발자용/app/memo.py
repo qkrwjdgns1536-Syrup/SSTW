@@ -9,6 +9,8 @@
 - 저장 강화: 1초마다 전체 자동 저장 + 원자적 저장 + 백업 — 컴퓨터를 껐다 켜도 그대로
 - 축소: 상단바 더블클릭 또는 ○ 버튼 → 구석의 동그라미, 클릭하면 복원
 - Ctrl+Z(실행 취소) / Ctrl+Y(다시 실행) / Ctrl+C·X·V / Ctrl+A 지원
+- 구분선/스크롤바: 상단바 아래 가는 구분선 + 본문 오른쪽 세로 스크롤바
+- 메모 색: 상단바 🎨 — 메모마다 색 변경 (팔레트 6색, 저장은 선택키 "color")
 - 앱을 다시 실행하면 저장된 메모가 그대로 복원됨
 """
 import json
@@ -18,7 +20,7 @@ from tkinter import messagebox
 import uuid
 
 from collapse import CollapseCircle
-from resize import Resizer, add_note_strips
+from resize import EDGE, Resizer, add_note_strips
 
 NOTE_BG = "#fdf3a0"        # 포스트잇 노랑
 NOTE_BORDER = "#d9c862"
@@ -28,6 +30,55 @@ NOTE_SEL = "#e8d98a"       # 선택 영역 (하얀색 방지)
 NOTE_W, NOTE_H = 320, 280
 MIN_W, MIN_H = 200, 150
 FONT = ("Malgun Gothic", 11)
+
+# 메모 색 팔레트 — (배경, 테두리), 첫 항목이 기본값 (기존 노랑 유지)
+NOTE_PALETTE = (
+    ("#fdf3a0", "#d9c862"),   # 노랑 (기본)
+    ("#ffd1dc", "#e8a9bd"),   # 핑크
+    ("#cfe8ff", "#a8c8e8"),   # 하늘
+    ("#c9f0dc", "#9ed3b4"),   # 민트
+    ("#ffe0b8", "#e0b884"),   # 주황
+    ("#e3d4ff", "#bfa6e8"),   # 보라
+)
+SB_W = 10                   # 스크롤바 폭 (얇게)
+
+
+# -- 색 보조 (팔레트 파생색 만들기) ----------------------------------------
+
+def _rgb(color):
+    c = color.lstrip("#")
+    return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _hex_of(rgb):
+    return "#{:02x}{:02x}{:02x}".format(*(max(0, min(255, int(v))) for v in rgb))
+
+
+def _mix(c1, c2, t):
+    """두 색을 비율 t 로 섞는다 (t=0 → c1, t=1 → c2)."""
+    a, b = _rgb(c1), _rgb(c2)
+    return _hex_of(a[i] + (b[i] - a[i]) * t for i in range(3))
+
+
+def _shade(c, f):
+    """색을 f 배로 밝게/어둡게 한다 (f<1 어둡게, f>1 밝게)."""
+    return _hex_of(v * f for v in _rgb(c))
+
+
+def _palette_of(color):
+    """저장된 색으로 팔레트 항목(배경, 테두리)을 찾는다 — 못 찾으면 기본 노랑."""
+    for item in NOTE_PALETTE:
+        if item[0] == color:
+            return item
+    return NOTE_PALETTE[0]
+
+
+def _round_rect(canvas, x1, y1, x2, y2, r, **kw):
+    """Canvas 에 둥근 사각형을 그린다 (다각형 + smooth)."""
+    pts = (x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+           x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+           x1, y2, x1, y2 - r, x1, y1 + r, x1, y1)
+    return canvas.create_polygon(pts, smooth=True, **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -104,12 +155,17 @@ class StickyNote(tk.Toplevel):
         self.manager = manager
         self.note = note
         self._save_job = None
+        self._palette_win = None      # 색 팔레트 팝업 (한 번에 하나만)
+        self._btns = []               # 상단바 오른쪽 버튼들 (색 변경 시 다시 칠함)
+        # 메모 색 — store 의 선택 키 "color" (없으면 기본 노랑, 하위 호환)
+        self.bg, self.border = _palette_of(note.get("color"))
+        entry_bg = _mix(self.bg, "#ffffff", 0.5)   # 제목칸용 파생 배경색
 
         self.overrideredirect(True)
         # ※ 투명 처리(transparentcolor)를 쓰지 않는다 — 한글 IME 입력이
         #    흰 상자로 뜨거나 어긋나는 버그의 원인임
-        self.configure(bg=NOTE_BG, highlightthickness=1,
-                       highlightbackground=NOTE_BORDER)
+        self.configure(bg=self.bg, highlightthickness=1,
+                       highlightbackground=self.border)
 
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         w = max(MIN_W, min(int(note.get("w", NOTE_W)), sw))
@@ -120,19 +176,26 @@ class StickyNote(tk.Toplevel):
 
         # 상단바 (드래그 이동 · 더블클릭 축소 · 제목 입력 · 버튼들)
         # — 배경(⠿) = 끌어서 이동 / 칸(테두리) = 제목 입력 임을 구분되게 표시
-        self.header = tk.Frame(self, bg=NOTE_BG, cursor="fleur")
+        self.header = tk.Frame(self, bg=self.bg, cursor="fleur")
         self.header.pack(fill="x", padx=8, pady=(6, 2))
-        grip = tk.Label(self.header, text="⠿", bg=NOTE_BG, fg=NOTE_MUTE,
-                        font=("Segoe UI", 10), cursor="fleur")
-        grip.pack(side="left", padx=(0, 2))
-        self.pin_lbl = tk.Label(self.header, text="📌", bg=NOTE_BG,
+        self.grip_lbl = tk.Label(self.header, text="⠿", bg=self.bg, fg=NOTE_MUTE,
+                                 font=("Segoe UI", 10), cursor="fleur")
+        self.grip_lbl.pack(side="left", padx=(0, 2))
+        self.pin_lbl = tk.Label(self.header, text="📌", bg=self.bg,
                                 font=("Segoe UI", 9), cursor="fleur")
         self.pin_lbl.pack(side="left")
+        # 🎨 메모 색 팔레트 (메모마다 따로 바꿈)
+        self.color_lbl = tk.Label(self.header, text="🎨", bg=self.bg,
+                                  font=("Segoe UI", 9), cursor="hand2")
+        self.color_lbl.pack(side="left")
+        self.color_lbl.bind("<Button-1>", self._open_palette)
+        self.color_lbl.bind("<Enter>", lambda e: self.color_lbl.config(fg=NOTE_TEXT))
+        self.color_lbl.bind("<Leave>", lambda e: self.color_lbl.config(fg=NOTE_MUTE))
         self.title_entry = tk.Entry(self.header, font=("Malgun Gothic", 9, "bold"),
-                                    bg="#fffbe0", fg=NOTE_TEXT, insertbackground=NOTE_TEXT,
+                                    bg=entry_bg, fg=NOTE_TEXT, insertbackground=NOTE_TEXT,
                                     relief="flat", bd=0, width=14, cursor="xterm",
-                                    highlightthickness=1, highlightbackground="#d9c98a",
-                                    highlightcolor="#c9b45f")
+                                    highlightthickness=1, highlightbackground=self.border,
+                                    highlightcolor=_shade(self.border, 0.8))
         self.title_entry.pack(side="left", padx=(4, 0))
         self.title_entry.insert(0, note.get("title", ""))
         self.title_entry.bind("<KeyRelease>", lambda e: self._save_title())
@@ -142,30 +205,54 @@ class StickyNote(tk.Toplevel):
         self._btn(self.header, "○", self.toggle_collapse)
         self._btn(self.header, "＋", self.manager.new_note)
 
-        # 메모 본문
-        self.text = tk.Text(self, wrap="word", font=FONT,
-                            bg=NOTE_BG, fg=NOTE_TEXT, insertbackground=NOTE_TEXT,
+        # 구분선: 상단바와 본문 사이 가는 선 (노트 테두리색, 색 변경 시 따라감)
+        self.divider = tk.Frame(self, bg=self.border, height=1)
+        self.divider.pack(fill="x", padx=8)
+
+        # 메모 본문 + 세로 스크롤바
+        # — 스크롤바는 가장자리 크기 조절 스트립(가로 폭 resize.EDGE, 불투명
+        #   배경색)이 덮지 않도록 EDGE + 2 px 안쪽에 둔다 (잘려 보이는 문제 방지)
+        self.body = tk.Frame(self, bg=self.bg)
+        self.body.pack(fill="both", expand=True,
+                       padx=(8, EDGE + 2), pady=(2, EDGE + 2))
+        self.text = tk.Text(self.body, wrap="word", font=FONT,
+                            bg=self.bg, fg=NOTE_TEXT, insertbackground=NOTE_TEXT,
                             selectbackground=NOTE_SEL, selectforeground=NOTE_TEXT,
                             relief="flat", bd=0, highlightthickness=0,
                             padx=12, pady=8, undo=True, maxundo=-1)
-        self.text.pack(fill="both", expand=True, padx=8, pady=(2, 8))
+        self.scrollbar = tk.Scrollbar(self.body, orient="vertical", bd=0,
+                                      relief="flat", highlightthickness=0,
+                                      command=self.text.yview)
+        # 스크롤바를 먼저 pack 해야 한다 — 확장하는 Text 를 먼저 pack 하면
+        # pack 공간 계산에서 스크롤바가 0px 로 밀려 표시되지 않는다
+        self.scrollbar.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True, padx=(0, 2))
+        # 마우스 휠 스크롤도 yview 를 거치므로 스크롤바와 자동 동기화됨
+        self.text.configure(yscrollcommand=self.scrollbar.set)
+        self._style_scrollbar()
         self.text.insert("1.0", note.get("text", ""))
         self.text.edit_modified(False)
 
         # 한글 조합 미리보기: 흰 상자 대신 메모 색상으로 표시
         import ime_fix
-        ime_fix.install(self.text, NOTE_SEL, NOTE_TEXT, FONT)
-        ime_fix.install(self.title_entry, "#fffbe0", NOTE_TEXT,
-                        ("Malgun Gothic", 9, "bold"))
+        self._ime_text = ime_fix.install(self.text, NOTE_SEL, NOTE_TEXT, FONT)
+        self._ime_title = ime_fix.install(self.title_entry, entry_bg, NOTE_TEXT,
+                                          ("Malgun Gothic", 9, "bold"))
 
         # 크기 조절: 가장자리 어디든 잡아끌기 (상하좌우 + 모서리)
-        self.grip = tk.Label(self, text="◢", bg=NOTE_BG, fg=NOTE_MUTE,
-                             font=("Segoe UI", 8))
+        self.grip = tk.Label(self, text="◢", bg=self.bg, fg=NOTE_MUTE,
+                             font=("Segoe UI", 8), cursor="size_nw_se")
         self.grip.place(relx=1.0, rely=1.0, anchor="se")
+        # ◢ 손잡이가 SE 스트립을 덮으므로, 여기서 크기 조절을 시작해야 한다
+        # (이 바인딩이 없어 우하단 대각선만 안 됐던 것 — Resizer의
+        #  bind_all이 이동/종료를 전역 처리하므로 시작만 연결하면 됨)
+        self.grip.bind("<Button-1>",
+                       lambda e: self._resizer.start("se", e))
         self._resizer = Resizer(self, on_end=self._resize_end,
                                 min_w=MIN_W, min_h=MIN_H,
-                                max_w=max(900, sw), max_h=max(800, sh))
-        add_note_strips(self, self._resizer, NOTE_BG)
+                                max_w=max(900, sw), max_h=max(800, sh),
+                                keep_ratio=False)   # 메모는 자유 크기 (위젯 창은 keep_ratio=True 사용 예정)
+        self._strips = add_note_strips(self, self._resizer, self.bg)
         self.grip.lift()
 
         # 고정(📌) 상태
@@ -186,7 +273,7 @@ class StickyNote(tk.Toplevel):
         self.text.bind("<Control-v>", self._paste)
 
         # 상단바: 드래그 이동 / 더블클릭 축소 / 우클릭 메뉴
-        for item in (self.header, grip):
+        for item in (self.header, self.grip_lbl):
             item.bind("<Button-1>", self._drag_start)
             item.bind("<B1-Motion>", self._drag_move)
             item.bind("<ButtonRelease-1>", self._drag_end)
@@ -203,12 +290,108 @@ class StickyNote(tk.Toplevel):
 
     # -- 버튼 --------------------------------------------------------------
     def _btn(self, parent, label, cmd):
-        lbl = tk.Label(parent, text=label, bg=NOTE_BG, fg=NOTE_MUTE,
+        lbl = tk.Label(parent, text=label, bg=self.bg, fg=NOTE_MUTE,
                        font=("Segoe UI", 11), cursor="hand2", padx=6)
         lbl.pack(side="right")
+        self._btns.append(lbl)
         lbl.bind("<Button-1>", lambda e: cmd())
         lbl.bind("<Enter>", lambda e: lbl.config(fg=NOTE_TEXT))
         lbl.bind("<Leave>", lambda e: lbl.config(fg=NOTE_MUTE))
+
+    # -- 메모 색 (🎨) ------------------------------------------------------
+    def _style_scrollbar(self):
+        """스크롤바를 메모 파생색으로 얇게 칠한다.
+        width/arrowcolor 는 Tk 버전에 따라 없는 옵션이라 실패해도 무시한다."""
+        trough = _mix(self.bg, self.border, 0.45)
+        try:
+            self.scrollbar.configure(width=SB_W)
+        except tk.TclError:
+            pass
+        try:
+            self.scrollbar.configure(
+                troughcolor=trough, background=self.border,
+                activebackground=_shade(self.border, 0.85),
+                arrowcolor=_shade(self.border, 0.7))
+        except tk.TclError:
+            self.scrollbar.configure(
+                troughcolor=trough, background=self.border,
+                activebackground=_shade(self.border, 0.85))
+
+    def _open_palette(self, _e=None):
+        """🎨 — 메모 옆/아래에 색 팔레트 팝업을 띄운다 (클릭 즉시 적용 + 저장)."""
+        pop = getattr(self, "_palette_win", None)
+        if pop is not None and pop.winfo_exists():
+            pop.destroy()             # 다시 누르면 닫힘
+            self._palette_win = None
+            return
+        pop = tk.Toplevel(self)
+        self._palette_win = pop
+        pop.overrideredirect(True)
+        pop.wm_attributes("-topmost", True)
+        pop.configure(bg=self.border, highlightthickness=1,
+                      highlightbackground=self.border)
+        panel_bg = _mix(self.bg, "#ffffff", 0.72)
+        row = tk.Frame(pop, bg=panel_bg)
+        row.pack(padx=1, pady=1)
+        for bg, border in NOTE_PALETTE:
+            cv = tk.Canvas(row, width=42, height=30, bg=panel_bg,
+                           highlightthickness=0, cursor="hand2")
+            cv.pack(side="left", padx=3, pady=4)
+            cur = (bg == self.bg)     # 지금 색은 테두리로 표시
+            _round_rect(cv, 3, 3, 39, 27, 8, fill=bg,
+                        outline=NOTE_TEXT if cur else border,
+                        width=2 if cur else 1)
+            cv.bind("<Button-1>", lambda e, b=bg, d=border: self.apply_color(b, d))
+        pop.bind("<Escape>", lambda e: pop.destroy())
+
+        def _focus_out(e):
+            # 스와치 클릭 시의 포커스 이동으로 닫히지 않도록,
+            # 팝업 자체가 포커스를 잃을 때만 닫는다
+            if e.widget is pop:
+                pop.destroy()
+
+        pop.bind("<FocusOut>", _focus_out)
+        # 위치: 메모 상단 바로 아래 (화면 밖이면 안쪽으로 보정)
+        pop.update_idletasks()
+        pw, ph = pop.winfo_reqwidth(), pop.winfo_reqheight()
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        x = max(8, min(self.winfo_x() + 8, sw - pw - 8))
+        y = max(8, min(self.winfo_y() + self.header.winfo_height() + 14,
+                       sh - ph - 8))
+        pop.geometry(f"{pw}x{ph}+{x}+{y}")
+        pop.focus_set()
+
+    def apply_color(self, bg, border):
+        """이 메모의 색을 바꾸고 바로 저장한다 (다른 메모에는 영향 없음)."""
+        self.bg, self.border = bg, border
+        self.note["color"] = bg       # 선택 키 — 없는 메모는 기본 노랑 유지
+        self.manager.store.save()
+        self._apply_colors()
+        pop = getattr(self, "_palette_win", None)
+        if pop is not None and pop.winfo_exists():
+            pop.destroy()
+        self._palette_win = None
+
+    def _apply_colors(self):
+        """색이 바뀌면 상단바/본문/구분선/손잡이/스크롤바 색을 모두 다시 칠한다.
+        (콜라프즈 동그라미 색은 바꾸지 않는다)"""
+        entry_bg = _mix(self.bg, "#ffffff", 0.5)
+        self.configure(bg=self.bg, highlightbackground=self.border)
+        for w in (self.header, self.grip_lbl, self.pin_lbl, self.color_lbl,
+                  self.body, self.text, self.grip):
+            w.configure(bg=self.bg)
+        for w in self._btns:
+            w.configure(bg=self.bg)
+        self.divider.configure(bg=self.border)
+        self.title_entry.configure(bg=entry_bg,
+                                   highlightbackground=self.border,
+                                   highlightcolor=_shade(self.border, 0.8))
+        for f in self._strips:
+            f.configure(bg=self.bg)
+        self._style_scrollbar()
+        # 한글 조합 미리보기 색도 따라간다
+        if self._ime_title is not None:
+            self._ime_title.bg = entry_bg
 
     def _menu(self, e):
         menu = tk.Menu(self, tearoff=0, bg="#fffbe0", fg=NOTE_TEXT,
