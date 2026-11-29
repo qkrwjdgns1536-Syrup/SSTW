@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.9.3"
+APP_VERSION = "2.9.4"
 
 
 def tw_detect_changes(tweek):

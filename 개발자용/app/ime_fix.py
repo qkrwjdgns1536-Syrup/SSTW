@@ -1,24 +1,21 @@
 # -*- coding: utf-8 -*-
-"""IME 조합(흰 상자) 제거 + 우리 색 미리보기 — v2.3 재설계.
+"""IME 조합(흰 상자) 제거 — v2.9.4 인라인 조합 (쌤보드/크로미엄 방식).
 
 [흰 상자의 정체]
-한글을 입력하면 Windows 기본 IME 가 조합 중인 글자를 별도 창(흰 배경,
-class "Default IME")으로 커서 옆에 띄운다. 이 창은 OS 가 그리므로
-앱 배경색과 어울리지 않고, 투명 창 위에서는 흰 상자로 보인다.
+메모는 레이어(둥근 모서리·투명) 창이라, 별도 창(Toplevel)으로 조합을
+미리보기하면 항상 흰 사각형으로 튀어나온다. 쌤보드(크로미엄)가 흰 배경이
+없는 이유는 조합 중인 글자를 '위젯 안에 직접' 그리기 때문이다.
 
-[이 모듈이 하는 일]
-1) WM_IME_SETCONTEXT 에서 ISC_SHOWUICOMPOSITIONWINDOW 플래그를 떼어
-   기본 조합창을 아예 안 띄우게 요청하고,
-2) 그래도 뜰 경우를 대비해 ImmSetCompositionWindow 로 조합창을
-   화면 밖(-30000,-30000)으로 보낸 뒤,
-3) 커서 옆에 우리가 직접 메모 배경색과 같은 미리보기를 그린다.
+[이 모듈이 하는 일 — 쌤보드와 동일 전략]
+1) WM_IME_SETCONTEXT 에서 조합창·안내창 비트 제거 + 조합창 화면 밖 이동
+   → OS 기본 흰 조합창 아예 안 뜸
+2) 조합 중인 글자는 Text 위젯 안에 인라인으로 직접 삽입(밑줄 태그) —
+   배경이 곧 메모 배경이라 흰 상자가 있을 수 없다
+3) 확정(GCS_RESULTSTR) 직전 인라인 조합을 제거 → Tk 확정 삽입이 그 자리에
+4) 후보창(선택 목록)은 커서 아래 유지 (ImmSetCandidateWindow, CFS_EXCLUDE)
+Entry(제목·설정)는 태그가 없어 기존 팁 방식 폴백.
 
-[중요] IME 메시지(WM_IME_COMPOSITION 등)는 절대 소비하지 않는다.
-이전 버전들은 메시지를 return 0 로 먹어 버려 조합이 유실되고,
-포커스 이동 시 마지막 글자가 삭제되는 버그를 낳았다.
-지금은 관찰·보정만 하고 기본 처리(DefSubclassProc)를 항상 통과시키므로
-Tk 의 확정 삽입/삭제 처리가 원래대로 동작한다.
-
+[중요] IME 메시지는 절대 소비하지 않는다 (DefSubclassProc 항상 통과).
 전력: 조합 중에만 80ms 폴링, 평소에는 아무 동작 없음.
 디버그: 환경변수 SCHEDULETIMER_IME_DEBUG=1 → TEMP 폴더의 ime_debug.txt
 """
@@ -38,11 +35,13 @@ ISC_SHOWUIALLCANDIDATEWINDOW = 0x0000000F
 ISC_SHOWUICOMPOSITIONWINDOW = 0x80000000   # ← 진짜 조합창 비트
 ISC_SHOWUIGUIDELINE = 0x40000000           # 안내창(가이드라인)도 제거
 GCS_COMPSTR = 0x0008
+GCS_RESULTSTR = 0x0800
 WM_IME_SETCONTEXT = 0x0281
 WM_IME_STARTCOMPOSITION = 0x010D
 WM_IME_COMPOSITION = 0x010F
 WM_IME_ENDCOMPOSITION = 0x010E
 CFS_POINT = 0x0002
+CFS_EXCLUDE = 0x0080
 POLL_MS = 80          # 조합 중 폴링 주기
 EMPTY_STOP = 6        # 조합 문자열이 연속 N번 비면 폴링 종료
 
@@ -106,11 +105,18 @@ class ImeComposer:
         self._poll_id = None
         self._empty = 0
         self._cb = None
+        self._comp_len = 0        # 인라인 조합 길이 (Text 전용)
         try:
             self.hwnd = int(widget.winfo_id())
         except Exception:
             self.hwnd = 0
         self._install()
+        try:
+            # 조합 중 표시 — 밑줄 (배경은 위젯 배경 그대로 = 흰 상자 불가)
+            if hasattr(widget, "tag_configure"):
+                widget.tag_configure("ime_comp", underline=True)
+        except Exception:
+            pass
         try:
             widget.bind("<Destroy>", self._on_destroy, add="+")
         except Exception:
@@ -142,18 +148,27 @@ class ImeComposer:
             elif msg == WM_IME_STARTCOMPOSITION:
                 _dlog("START", hwnd)
                 self._offscreen(hwnd)
+                self._place_candidate(hwnd)
+                self._comp_len = 0
                 self._start_poll()
             elif msg == WM_IME_COMPOSITION:
                 self._offscreen(hwnd)
+                self._place_candidate(hwnd)
                 self._start_poll()
                 try:
-                    self.widget.after_idle(self._update_preview)
+                    lpv = int(lp)
+                    comp = self._read_comp() if (lpv & GCS_COMPSTR) else None
+                    if lpv & GCS_RESULTSTR:
+                        self._clear_comp()   # 확정 삽입 자리 비우기
+                    if comp is not None:
+                        self._set_comp(comp)
                 except Exception:
                     pass
             elif msg == WM_IME_ENDCOMPOSITION:
                 _dlog("END", hwnd)
                 try:
-                    self.widget.after_idle(self._hide_tip)
+                    self._clear_comp()
+                    self._hide_tip()
                 except Exception:
                     pass
         except Exception:
@@ -176,6 +191,27 @@ class ImeComposer:
         except Exception:
             pass
 
+    def _place_candidate(self, hwnd):
+        """후보창(선택 목록)은 커서 아래 유지 — 조합창과 독립 위치 지정."""
+        pos = self._pos()
+        if pos is None:
+            return
+        x, y, h = pos
+        try:
+            ctx = imm32.ImmGetContext(hwnd)
+            if not ctx:
+                return
+            try:
+                cf = _COMPOSITIONFORM()      # CANDIDATEFORM 과 동일 레이아웃
+                cf.dwStyle = CFS_EXCLUDE
+                cf.ptCurrentPos = _POINT(x, y + h)
+                cf.rcArea = wintypes.RECT(x, y, x + 2, y + h)
+                imm32.ImmSetCandidateWindow(ctx, ctypes.byref(cf))
+            finally:
+                imm32.ImmReleaseContext(hwnd, ctx)
+        except Exception:
+            pass
+
     # -- 조합 중 폴링 (보정 유지 + 미리보기 갱신) --------------------------
     def _start_poll(self):
         if self._poll_id is not None:
@@ -192,14 +228,16 @@ class ImeComposer:
         except Exception:
             return
         self._offscreen(self.hwnd)
-        if self._read_comp():
+        s = self._read_comp()
+        if s:
             self._empty = 0
         else:
             self._empty += 1
             if self._empty >= EMPTY_STOP:
+                self._set_comp("")
                 self._hide_tip()
                 return
-        self._update_preview()
+        self._set_comp(s)
         try:
             self._poll_id = self.widget.after(POLL_MS, self._poll)
         except Exception:
@@ -213,6 +251,56 @@ class ImeComposer:
                 pass
             self._poll_id = None
         self._hide_tip()
+
+    # -- 인라인 조합 (쌤보드/크로미엄 방식 — 위젯 안에 직접 그림) -----------
+    def _set_comp(self, s):
+        """조합 문자열을 Text 위젯 안에 인라인으로 그린다.
+        Text 가 아니면(Entry 등) 기존 팁 방식 폴백."""
+        w = self.widget
+        if not hasattr(w, "tag_configure"):
+            if s:
+                self._update_preview()
+            else:
+                self._hide_tip()
+            return
+        if not s and not self._comp_len:
+            return
+        try:
+            if not w.winfo_exists():
+                return
+        except Exception:
+            return
+        try:
+            if not self._comp_len:
+                # 새 조합 시작점 고정 (왼쪽 중력 — 텍스트가 끼어들어도 고정)
+                try:
+                    w.mark_unset("ime_anchor")
+                except Exception:
+                    pass
+                w.mark_set("ime_anchor", "insert")
+                w.mark_gravity("ime_anchor", "left")
+            else:
+                w.delete("ime_anchor", "ime_anchor+%dc" % self._comp_len)
+            self._comp_len = 0
+            if s:
+                w.insert("ime_anchor", s, "ime_comp")
+                self._comp_len = len(s)
+                w.mark_set("insert", "ime_anchor+%dc" % len(s))
+            else:
+                w.mark_set("insert", "ime_anchor")
+        except Exception:
+            pass
+
+    def _clear_comp(self):
+        """인라인 조합 제거 + 커서를 조합 시작점으로 (확정 삽입 준비)."""
+        w = self.widget
+        try:
+            if self._comp_len:
+                w.delete("ime_anchor", "ime_anchor+%dc" % self._comp_len)
+            w.mark_set("insert", "ime_anchor")
+        except Exception:
+            pass
+        self._comp_len = 0
 
     # -- 미리보기 ----------------------------------------------------------
     def _read_comp(self):
