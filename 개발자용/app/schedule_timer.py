@@ -140,25 +140,32 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.9.5"
+APP_VERSION = "2.9.6"
 
 
-def tw_detect_changes(tweek, who="", extra=None):
-    """교사 시간표 변경 감지 (쌤보드: 컴시간 알리미 연동 + 변경 강조).
+def _as_int(v, d=0):
+    try:
+        return int(v)
+    except Exception:
+        return d
+
+
+def tw_detect_changes(tweek, who=""):
+    """교사 시간표 변경 감지 (쌤보드식: 학교 시간표 '데이터 변경' 만 강조).
     이전 스냅샷과 비교해 바뀐 칸 {(ymd, 교시)} 반환 — 내부에 스냅샷 저장.
-    주의: '이름 바꿈·주 교체' 는 변경이 아니다 — 대상(ident)이 다르면 비교 리셋.
-    extra = 그리드 내장 변경 데이터(실제 변경) — 있으면 그것을 우선."""
+    주의 (사용자 지적): '이름 바꿈·재검색·첫 조회' 로 달라진 시간표는 변경이 아님 —
+    강조하지 않는다. 같은 대상의 실제 데이터가 바뀐 칸만 강조."""
     path = os.path.join(CONFIG_DIR, "teacher_snap.json")
-    new = {d: sorted((int(p), str(s), str(c)) for p, s, c in (tweek.get(d) or []))
+    new = {d: sorted((_as_int(p), str(s), str(c)) for p, s, c in (tweek.get(d) or []))
            for d in (tweek or {})}
     ident = "%s|%s" % (who, min(new) if new else "")
     old, prev_changed, prev_ident = {}, set(), None
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        old = {d: sorted((int(p), str(s), str(c)) for p, s, c in v)
+        old = {d: sorted((_as_int(p), str(s), str(c)) for p, s, c in v)
                for d, v in (data.get("snap") or {}).items()}   # 정규화(튜플)
-        prev_changed = {(d, p) for d, p in data.get("changed") or []}
+        prev_changed = {(str(d), _as_int(p)) for d, p in data.get("changed") or []}
         prev_ident = data.get("ident")
     except Exception:
         pass
@@ -169,12 +176,11 @@ def tw_detect_changes(tweek, who="", extra=None):
         for p, _s, _c in (a ^ b):
             delta.add((d, p))
     if not old or prev_ident != ident:
-        # 첫 스냅샷/대상 교체/새 주 — 스냅샷 비교 무효 (사용자: 이름 바꿈 ≠ 변경)
-        changed = set(extra or ())
-    elif extra:
-        changed = set(extra)   # 그리드 내장 실제 변경 우선
+        # 첫 조회/대상 교체/새 주 — 아무것도 강조 안 함
+        # (사용자 지적: 이름 바꿔서 생긴 시간표 차이는 '변경'이 아님)
+        changed = set()
     elif new != old:
-        changed = delta        # 같은 교사·같은 주에서 바뀐 칸만 강조
+        changed = {(str(d), _as_int(p)) for d, p in delta}   # 실제 데이터 변경 칸만
     else:
         changed = prev_changed
     try:
@@ -960,14 +966,26 @@ class Widget:
         # 빈 데이터라도 "가져오기 완료"로 처리 — 창이 '가져오는 중…'에 멈추지 않도록
         self._neis_day = ymd
         if week is not None:
-            self._tt_week = week     # 빈 결과도 반영 (성공한 조회)
+            # 교시 정규화 — NEIS 는 문자열("1") 교시 → int 변환 필수 (크래시 방지)
+            w2 = {}
+            for d, day in (week or {}).items():
+                row = {}
+                for k, v in (day or {}).items():
+                    try:
+                        row[int(k)] = v
+                    except Exception:
+                        pass
+                w2[d] = row
+            self._tt_week = w2     # 빈 결과도 반영 (성공한 조회)
         if tweek is not None:
+            tweek = {d: sorted((_as_int(p), str(s), str(c)) for p, s, c in (rows or []))
+                     for d, rows in (tweek or {}).items()}
             self._teacher_week = tweek
-            # 변경 칸 강조 — 교사·주 단위 스냅샷 비교 (대상 바뀌면 리셋) +
-            # 그리드 내장 실제 변경 우선 (쌤보드식)
+            # 변경 강조 = 학교 시간표 '데이터 변경' 만 (쌤보드식).
+            # 이름 바꿈/재검색/첫 조회 로 인한 차이는 강조 X (사용자 지적)
             ne = self.cfg.get("neis") or {}
-            self._tt_changed = tw_detect_changes(
-                tweek, ne.get("teacher") or "", tchg)
+            who = "%s|%s" % (ne.get("teacher_raw") or "", ne.get("teacher") or "")
+            self._tt_changed = tw_detect_changes(tweek, who)
         if data:
             try:
                 self._tt_subjects = {int(k): v for k, v in (data.get("subjects") or {}).items()}
@@ -1485,34 +1503,45 @@ class NeisWindow(tk.Toplevel):
         for d in days:
             dd = week.get(d) or {}
             if mine_mode:
-                maxp = max(maxp, max((p for p, _s, _c in dd), default=0))
+                maxp = max(maxp, max((_as_int(p) for p, _s, _c in dd), default=0))
             else:
-                maxp = max(maxp, max(dd.keys(), default=0))
-        grid = tk.Frame(self.tt_frame, bg=c["bg"])
+                maxp = max(maxp, max((_as_int(k) for k in dd.keys()), default=0))
+        lunch = maxp >= 5    # 4·5교시 사이 점심시간 (사용자 요청)
+        # 구분선: 프레임 배경(track)이 1px 틈으로 보이는 격자 (사용자 요청)
+        grid = tk.Frame(self.tt_frame, bg=c["track"])
         grid.pack(fill="both", expand=True, padx=6, pady=(2, 6))
         for ci, lab in enumerate(["", "월", "화", "수", "목", "금"]):
             is_today = ci >= 1 and days[ci - 1] == ymd
             tk.Label(grid, text=lab, font=("Segoe UI", 9, "bold"),
-                     bg=c["accent"] if is_today else c["track"],
+                     bg=c["accent"] if is_today else c["bg"],
                      fg=c["on_accent"] if is_today else c["muted"],
-                     padx=2, pady=2).grid(row=0, column=ci, sticky="nsew")
+                     padx=2, pady=2).grid(row=0, column=ci, sticky="nsew",
+                                          padx=1, pady=1)
         for p in range(1, max(maxp, 1) + 1):
-            tk.Label(grid, text=f"{p}시", font=("Segoe UI", 8),
-                     bg=c["bg"], fg=c["muted"], width=3).grid(row=p, column=0)
+            row = p + 1 + (1 if lunch and p > 4 else 0)
+            tk.Label(grid, text=f"{p}교시", font=("Segoe UI", 8),
+                     bg=c["bg"], fg=c["muted"], width=5
+                     ).grid(row=row, column=0, sticky="nsew", padx=1, pady=1)
             for ci, d in enumerate(days, start=1):
                 dd = week.get(d) or {}
                 chg = mine_mode and (d, p) in (getattr(w, "_tt_changed", None) or ())
                 if mine_mode:
-                    items = [f"{cls} {subj}" for pp, subj, cls in dd if pp == p]
+                    items = [f"{cls} {subj}" for pp, subj, cls in dd if _as_int(pp) == p]
                     txt = chr(10).join(items) if items else ""
                 else:
-                    txt = dd.get(p, "")
+                    txt = dd.get(p, "") or dd.get(str(p), "")
                 tk.Label(grid, text=txt,
                          font=("Segoe UI", 8, "bold") if chg else ("Segoe UI", 8),
                          wraplength=80,
                          justify="center", bg=c["bg"],
                          fg=c["accent"] if chg else c["fg"],
-                         padx=1, pady=2).grid(row=p, column=ci, sticky="nsew")
+                         padx=1, pady=2).grid(row=row, column=ci, sticky="nsew",
+                                              padx=1, pady=1)
+        if lunch:    # 점심시간 막대 (4·5교시 사이 — 가로로 긴 막대, 사용자 요청)
+            tk.Label(grid, text="🍚 점심시간", font=("Segoe UI", 8),
+                     bg=c["track"], fg=c["muted"], pady=2
+                     ).grid(row=6, column=0, columnspan=6, sticky="nsew",
+                            padx=1, pady=1)
         for ci in range(6):
             grid.columnconfigure(ci, weight=1)
         # 텍스트 미러 (테스트/호환 — 격자가 진짜 UI)
@@ -1527,7 +1556,7 @@ class NeisWindow(tk.Toplevel):
                     lines.append(f"{d[-4:]} {pp}교시 {dd[pp]}")
         self.body.config(text=chr(10).join(lines))
         # 세로 길이를 내용에 맞게 줄인다 (빈 공간 X — 사용자 요청)
-        need = 32 + 34 + (maxp + 1) * 24 + 46
+        need = 32 + 34 + (maxp + 1) * 24 + 46 + (26 if lunch else 0)
         self.geometry(f"{self._win_w}x{max(240, min(340, need))}")
         extra = ""
         if mine_mode and getattr(w, "_tt_changed", None):
@@ -2213,6 +2242,7 @@ class SettingsWindow(tk.Toplevel):
                 def _apply():
                     ne = self.widget.cfg.setdefault("neis", {})
                     ne["teacher"] = matches[0]
+                    ne["teacher_raw"] = name        # 변경 강조 식별용 (마스킹 대비)
                     ne["comci_school"] = picked["code"]
                     # 새 검색 = 새 편성으로 교체 (중복 편성 방지 — 사용자 요청)
                     self._mine_items = [tuple(x) for x in sorted(mine)]
