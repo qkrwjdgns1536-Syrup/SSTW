@@ -36,7 +36,7 @@ FONT_D = ("Segoe UI", 18, "bold")     # D-42 큰 글씨
 FONT_TITLE = ("Segoe UI", 11, "bold")
 FONT_HEAD = ("Segoe UI", 11, "bold")
 
-MIN_W, MIN_H = 420, 230   # 더 줄일 수 있게 (사용자 요청)
+MIN_W, MIN_H = 280, 230   # 가로 더 축소 (사용자 요청)
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -466,16 +466,14 @@ class DdayWindow(tk.Toplevel):
         body = tk.Frame(self, bg=LIST_BG)
         body.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(body, bg=LIST_BG, highlightthickness=0)
-        vsb = tk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=vsb.set)
+        self.vsb = tk.Scrollbar(body, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vsb.set)
         self.canvas.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
+        self._sb_shown = False   # 스크롤바는 내용이 넘칠 때만 (메모와 동일 정책)
         self.listframe = tk.Frame(self.canvas, bg=LIST_BG)
         self._listwin = self.canvas.create_window((0, 0), window=self.listframe,
                                                   anchor="nw")
-        self.listframe.bind(
-            "<Configure>",
-            lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.listframe.bind("<Configure>", self._on_list_cfg)
         self.canvas.bind(
             "<Configure>",
             lambda e: self.canvas.itemconfigure(self._listwin, width=e.width))
@@ -576,6 +574,28 @@ class DdayWindow(tk.Toplevel):
 
     def _set_status(self, text):
         self.status.configure(text=text)
+
+    def _on_list_cfg(self, _e=None):
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        self._sync_scrollbar()
+
+    def _sync_scrollbar(self):
+        """내용이 캔버스를 넘칠 때만 스크롤바를 보인다 (메모와 동일).
+        이벤트 시점에만 호출 — 주기 타이머 없음(가벼운 앱 최우선)."""
+        try:
+            if not self.canvas.winfo_exists():
+                return
+            bbox = self.canvas.bbox("all")
+            need = bool(bbox) and bbox[3] > self.canvas.winfo_height() + 2
+            if need == self._sb_shown:
+                return
+            self._sb_shown = need
+            if need:
+                self.vsb.pack(side="right", fill="y", before=self.canvas)
+            else:
+                self.vsb.pack_forget()
+        except tk.TclError:
+            pass
 
     # -- 목록 표시 --------------------------------------------------------
     def rebuild(self):

@@ -31,7 +31,12 @@ from ctypes import wintypes
 import tkinter as tk
 
 # -- Win32 상수 -----------------------------------------------------------
-ISC_SHOWUICOMPOSITIONWINDOW = 0x0004
+# SDK imm.h 정본 (예전에 0x0004 라고 잘못 적어 흰 조합창이 계속 떴다!
+# 0x0004 는 후보창 2번 비트라 제거해도 조합창과 무관했다)
+ISC_SHOWUICANDIDATEWINDOW = 0x00000001
+ISC_SHOWUIALLCANDIDATEWINDOW = 0x0000000F
+ISC_SHOWUICOMPOSITIONWINDOW = 0x80000000   # ← 진짜 조합창 비트
+ISC_SHOWUIGUIDELINE = 0x40000000           # 안내창(가이드라인)도 제거
 GCS_COMPSTR = 0x0008
 WM_IME_SETCONTEXT = 0x0281
 WM_IME_STARTCOMPOSITION = 0x010D
@@ -130,9 +135,10 @@ class ImeComposer:
     def _proc(self, hwnd, msg, wp, lp, uid, ref):
         try:
             if msg == WM_IME_SETCONTEXT:
-                # 기본 조합창(흰 상자) 안 띄우도록 플래그 제거 후 통과
+                # 조합창(흰 상자)·안내창 비트만 제거하고 후보창(0xF — 한자/선택창)은
+                # 꼭 남긴다. 나머지 비트는 그대로 통과.
                 _dlog("SETCONTEXT", hwnd, hex(int(lp) & 0xFFFFFFFF))
-                lp = LPARAM(int(lp) & ~ISC_SHOWUICOMPOSITIONWINDOW)
+                lp = LPARAM(int(lp) & ~0xC0000000)
             elif msg == WM_IME_STARTCOMPOSITION:
                 _dlog("START", hwnd)
                 self._offscreen(hwnd)
@@ -250,6 +256,9 @@ class ImeComposer:
             if self._tip is None or not self._tip.winfo_exists():
                 self._tip = tk.Toplevel(self.widget)
                 self._tip.overrideredirect(True)
+                # Toplevel 자체 배경·테두리까지 제거 — 흰 띠/회색 테두리 방지
+                self._tip.configure(bg=self.bg, borderwidth=0,
+                                    highlightthickness=0)
                 try:
                     self._tip.wm_attributes("-topmost", True)
                 except Exception:

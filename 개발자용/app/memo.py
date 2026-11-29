@@ -710,8 +710,12 @@ class NoteManager:
         n = len(self.windows)
         if near is not None:
             try:
-                x = near.winfo_x() + 28
-                y = near.winfo_y() + 28
+                # 타이머 바로 아래에 배치 — 타이머를 절대 가리지 않는다 (사용자 요청)
+                x = near.winfo_x()
+                y = near.winfo_y() + near.winfo_height() + 8
+                y += (n % 4) * 24          # 여러 메모는 사각지지 않게 조금씩 어긋나게
+                if y + NOTE_H > sh - 8:    # 아래가 화면 밖이면 타이머 위로
+                    y = max(8, near.winfo_y() - NOTE_H - 8)
             except Exception:
                 x, y = (sw - NOTE_W) // 2, (sh - NOTE_H) // 2
         else:

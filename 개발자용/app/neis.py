@@ -43,14 +43,23 @@ def _rows_of(r, path):
 
 
 def _get_paged(path, params, key=None, max_pages=40):
-    """NEIS 는 페이지당 최대 수십 건으로 잘리므로 pIndex 를 돌며 전부 모은다."""
-    out = []
+    """NEIS 는 페이지당 최대 수십 건으로 잘리므로 pIndex 를 돌며 전부 모은다.
+    서버가 pSize 를 무시하고 몇 건씩 줘도 빠짐없이 읽는다 — 빈 페이지나
+    전부 중복인 페이지에서만 종료 (예전엔 10건 미만이면 끊어 학급이 5개에서
+    잘렸다)."""
+    out, seen = [], set()
     for i in range(1, max_pages + 1):
         rows = _rows_of(_get(path, params, key, pIndex=i), path)
         if not rows:
             break
-        out.extend(rows)
-        if len(rows) < 10:          # 마지막 페이지
+        fresh = 0
+        for r in rows:
+            sig = json.dumps(r, sort_keys=True, ensure_ascii=False)
+            if sig not in seen:
+                seen.add(sig)
+                out.append(r)
+                fresh += 1
+        if fresh == 0:      # 전부 중복 = 같은 페이지 반복 → 종료
             break
     return out
 

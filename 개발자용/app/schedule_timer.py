@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.8.0"
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
@@ -820,13 +820,12 @@ class Widget:
 
     # -- 창 열기 -----------------------------------------------------------
     def open_dday(self):
-        """📅 D-Day 관리 창 — 이미 띄워져 있으면 복원(최소화 포함)."""
+        """📅 D-Day 관리 창 — 한 번 누르면 열고, 한 번 더 누르면 닫힘(토글)."""
         if DdayWindow is None or self.dday_store is None:
             return
         if self.dday_win is not None and self.dday_win.winfo_exists():
-            self.dday_win.deiconify()
-            self.dday_win.lift()
-            self.dday_win.focus_force()
+            self.dday_win.destroy()
+            self.dday_win = None
             return
         self.dday_win = DdayWindow(self.root, self.dday_store,
                                    confirm=messagebox.askyesno,
@@ -931,18 +930,33 @@ class Widget:
 
     def _open_neis_win(self, mode):
         n = self.cfg.get("neis") or {}
+        ref = "_tt_win" if mode == "tt" else "_meal_win"
+        win = getattr(self, ref, None)
+        if win is not None and win.winfo_exists():
+            win.destroy()          # 한 번 더 누르면 닫힘 (토글 — 사용자 요청)
+            setattr(self, ref, None)
+            return
+        if not (n.get("org") and n.get("code")):
+            # 메모리 cfg 가 낡은 경우(중복 인스턴스 등) — 디스크에서 다시 읽어 자가 치유
+            try:
+                fresh = load_config()
+                if (fresh.get("neis") or {}).get("org"):
+                    self.cfg = fresh
+                    n = fresh.get("neis") or {}
+            except Exception:
+                pass
         if not (n.get("org") and n.get("code")):
             messagebox.showinfo("학교 정보 필요", "설정 → 학교 정보에서 학교를 검색해 저장해 주세요",
                                 parent=self.root)
             self.open_settings()
             return
-        ref = "_tt_win" if mode == "tt" else "_meal_win"
-        win = getattr(self, ref)
-        if win is not None and win.winfo_exists():
-            win.deiconify(); win.lift(); win.focus_force()
+        try:
+            win = NeisWindow(self.root, self, mode)
+            setattr(self, ref, win)
+        except Exception as e:
+            messagebox.showerror("시간표", f"창을 여는 중 오류가 생겼어요{chr(10)}{e}",
+                                 parent=self.root)
             return
-        win = NeisWindow(self.root, self, mode)
-        setattr(self, ref, win)
         if self._neis_day != datetime.now().strftime("%Y%m%d"):
             self._neis_refresh(force=True)
 
@@ -1637,9 +1651,10 @@ class SettingsWindow(tk.Toplevel):
         tk.Button(btns, text="＋ 일정 추가", command=self.add_row).pack(side="left")
         tk.Button(btns, text="📋 목록 붙여넣기", command=self.open_paste).pack(side="left", padx=8)
         tk.Button(btns, text="🗑 이 그룹 일정 삭제", command=self.clear_current_group,
-                  bd=0, fg="#b03a3a").pack(side="right")
+                  relief="groove", bg="#f7e0e0", fg="#b23a48",
+                  activebackground="#eecccc", font=("Segoe UI", 9, "bold")).pack(side="left")
         tk.Label(btns, text="※ 교시 사이 쉬는 시간은 자동으로 계산돼요",
-                 fg="#8a8f9e", font=("Segoe UI", 8)).pack(side="right", padx=(0, 10))
+                 fg="#8a8f9e", font=("Segoe UI", 8)).pack(side="right")
 
         self.scroll = tk.Frame(f)
         self.scroll.pack(fill="both", expand=True)
@@ -2011,6 +2026,16 @@ class SettingsWindow(tk.Toplevel):
         self._mine_subj = ttk.Combobox(mrow, width=12, font=("Segoe UI", 10))
         self._mine_subj.pack(side="left", padx=(6, 0))
         self._btn(mrow, "＋ 추가", self._mine_add).pack(side="left", padx=(6, 0))
+        self._btn(mrow, "📋 학급 불러오기", self._scan_classes).pack(side="left", padx=(6, 0))
+        # 학급 직접 추가(폴백) — 인증키 제한으로 목록이 안 나오면 여기에 입력
+        mrow2 = tk.Frame(f)
+        mrow2.pack(anchor="w", padx=14, pady=(2, 0))
+        tk.Label(mrow2, text="학급 직접 추가:", font=("Segoe UI", 9)).pack(side="left")
+        self._mine_class_add = tk.Entry(mrow2, width=8, font=("Segoe UI", 9))
+        self._mine_class_add.pack(side="left", padx=4)
+        self._btn(mrow2, "추가", self._manual_class_add).pack(side="left")
+        tk.Label(mrow2, text="(학급이 안 나오면 여기에 입력 — 예: 1-5)",
+                 font=("Segoe UI", 8), fg="#8a8f9e").pack(side="left", padx=6)
         self._mine_items = [tuple(x) for x in (n0.get("mine") or [])]
         self._mine_chips = tk.Frame(f)
         self._mine_chips.pack(anchor="w", padx=14, pady=(2, 0))
@@ -2035,6 +2060,9 @@ class SettingsWindow(tk.Toplevel):
         self.neiskey_var = tk.StringVar(value=n0.get("key", ""))
         tk.Entry(krow, textvariable=self.neiskey_var, width=24, show="*",
                  font=("Segoe UI", 9)).pack(side="left", padx=6)
+        self._btn(krow, "✓ 인증 확인", self._check_key).pack(side="left")
+        self.key_status = tk.Label(krow, text="", font=("Segoe UI", 9))
+        self.key_status.pack(side="left", padx=(8, 0))
 
         try:
             import ime_fix
@@ -2045,16 +2073,91 @@ class SettingsWindow(tk.Toplevel):
         threading.Thread(target=self._scan_classes, daemon=True).start()
 
     # -- 내 수업 (교사용) 도우미 --------------------------------------------
-    def _scan_classes(self):
+    def _check_key(self):
+        """입력한 인증키가 진짜인지 실제 API 호출로 확인 — 사용자의 궁금증 해소용."""
+        key = self.neiskey_var.get().strip()
+        n = {"key": key}
+        if self._school_hits and 0 <= self.school_combo.current() < len(self._school_hits):
+            h = self._school_hits[self.school_combo.current()]
+            n.update({"org": h["org"], "code": h["code"]})
+        else:
+            for k in ("org", "code"):
+                n[k] = (self.widget.cfg.get("neis") or {}).get(k, "")
+        if not (n.get("org") and n.get("code")):
+            self.key_status.config(text="먼저 학교를 검색해 저장해 주세요", fg="#b03a3a")
+            return
+        if not key:
+            self.key_status.config(text="키가 비어 있어요 — 샘플키라 결과가 5개로 잘립니다",
+                                   fg="#b03a3a")
+            return
+        self.key_status.config(text="확인 중…", fg="#5a5f6e")
+        self.update_idletasks()
         try:
-            n = self.widget.cfg.get("neis") or {}
-            if not (n.get("org") and n.get("code")):
-                return
-            cls = neis.fetch_classes(n)
-            vals = [f"{g}-{c}" for g, c in cls]
-            self.after_idle(lambda: self._mine_class.config(values=vals))
+            ok, msg = neis.test_connection(n)
         except Exception:
-            pass
+            ok, msg = False, "네트워크 오류로 확인하지 못했어요"
+        if ok:
+            self.key_status.config(text="✓ 인증 성공 — " + msg, fg="#2c6e49")
+            self._scan_classes()   # 키가 맞으면 학급 목록도 바로 새로
+        else:
+            self.key_status.config(text="✗ 인증 실패 — " + msg, fg="#b03a3a")
+
+    def _manual_class_add(self):
+        """학급 직접 추가(폴백) — 콤보에 넣고 선택까지."""
+        v = self._mine_class_add.get().strip()
+        if not v:
+            return
+        vals = [str(x) for x in (self._mine_class.cget("values") or ())]
+        if v not in vals:
+            vals.append(v)
+            self._mine_class.config(values=vals)
+        self._mine_class.set(v)
+        self._mine_class_add.delete(0, "end")
+        self._load_class_subjects()
+
+    def _scan_classes(self):
+        """학급 목록 새로 불러오기 — 네트워크는 백그라운드, 결과는 인라인 표시.
+        (모달 창 X — 스레드/자동 호출에서도 안전)"""
+        def _ui(fn):
+            try:
+                self.after_idle(fn)
+            except RuntimeError:
+                pass   # 메인루프 미가동(테스트 등) — 조용히 무시
+
+        def _work():
+            vals = None
+            try:
+                n = self.widget.cfg.get("neis") or {}
+                if not (n.get("org") and n.get("code")):
+                    _ui(lambda: self.key_status.config(
+                        text="학교를 먼저 검색해 저장해 주세요", fg="#b03a3a"))
+                    return
+                key = self.neiskey_var.get().strip()
+                cls = neis.fetch_classes(dict(n, key=key))
+                vals = [f"{g}-{c}" for g, c in cls]
+            except Exception:
+                _ui(lambda: self.key_status.config(
+                    text="✗ 네트워크 오류로 학급을 못 불러왔어요", fg="#b03a3a"))
+                return
+            def _apply():
+                try:
+                    old = [str(x) for x in (self._mine_class.cget("values") or ())]
+                    merged = sorted(set(vals) | set(old))
+                    self._mine_class.config(values=merged)
+                    if vals:
+                        self._mine_class.set(vals[0])
+                        self._load_class_subjects()
+                    if len(vals) <= 5:
+                        self.key_status.config(
+                            text=f"⚠ 학급 {len(vals)}개뿐 — 인증키 미입력(샘플키5건)일 수 있어요. "
+                                 "[✓ 인증 확인] 후 다시 불러오세요", fg="#b03a3a")
+                    else:
+                        self.key_status.config(
+                            text=f"✓ 학급 {len(vals)}개 불러왔어요", fg="#2c6e49")
+                except Exception:
+                    pass
+            _ui(_apply)
+        threading.Thread(target=_work, daemon=True).start()
 
     def _load_class_subjects(self):
         """선택한 학급의 시간표에서 과목 목록을 뽑아 채운다 (없으면 직접 입력)."""
@@ -2280,16 +2383,29 @@ class SettingsWindow(tk.Toplevel):
 # ---------------------------------------------------------------------------
 
 def _single_instance():
-    """이미 실행 중이면 기존 창을 앞으로 보내고 지금 인스턴스를 끝낸다 (중복 방지)."""
+    """이미 실행 중이면 기존 창을 앞으로 보내고 지금 인스턴스를 끝낸다 (중복 방지).
+    ※ ctypes 기본 loader 는 GetLastError 가 깨질 수 있어 use_last_error 로 확실히 잡는다
+    (2026-11-29: 싱글턴 실패로 2개 동시 실행 → 구 cfg 인스턴스가 알림 반복 버그)."""
     try:
-        k32 = ctypes.windll.kernel32
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateMutexW(None, False, "ScheduleTimerWidget_Singleton_Mutex_v1")
-        if k32.GetLastError() == 183:          # ERROR_ALREADY_EXISTS
+        if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
             u32 = ctypes.windll.user32
             hwnd = u32.FindWindowW(None, APP_NAME)
             if hwnd:
                 u32.ShowWindow(hwnd, 9)        # SW_RESTORE (최소화였으면 복원)
                 u32.SetForegroundWindow(hwnd)
+            sys.exit(0)
+    except SystemExit:
+        raise
+    except Exception:
+        pass
+    # 보강: 뮤텍스 검사가 실패해도 같은 이름의 창이 이미 있으면 중복 실행 금지
+    try:
+        hwnd = ctypes.windll.user32.FindWindowW(None, APP_NAME)
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 9)
+            ctypes.windll.user32.SetForegroundWindow(hwnd)
             sys.exit(0)
     except SystemExit:
         raise
