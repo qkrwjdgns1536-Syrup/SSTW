@@ -278,14 +278,24 @@ def fetch_week(org, code, kind, grade, cls, ymd, key=None):
     return out
 
 
+def _subj_match(got, want):
+    """과목 일치 — '국어'/'국어A' 처럼 접미 차이는 같은 과목으로 본다."""
+    got = str(got or "").strip()
+    want = str(want or "").strip()
+    if not got or not want:
+        return False
+    return got == want or got.startswith(want) or want.startswith(got)
+
+
 def fetch_teacher_week(n, ymd, mine):
     """교사 주간 시간표(컴시간 알리미 스타일) → {ymd: [(교시, 과목, "3-1"), ...]}.
 
-    mine=[(학년,반,과목)] 의 학급들에 대해 이번 주 수업만 모은다.
+    mine=[(학년,반,과목)] 의 학급들에 대해 '내 과목' 수업만 모은다.
+    (타과목 제외 — 국어 쌤이면 국어만! 사용자 핵심 요청)
     """
     out = {}
     seen = set()
-    for g, c, _subj in mine:
+    for g, c, subj_want in mine:
         gc = (str(g), str(c))
         if gc in seen:
             continue
@@ -294,6 +304,8 @@ def fetch_teacher_week(n, ymd, mine):
                           gc[0], gc[1], ymd, n.get("key") or None)
         for day, subs in week.items():
             for p, subj in subs.items():
+                if not _subj_match(subj, subj_want):
+                    continue
                 out.setdefault(day, []).append((p, subj, f"{gc[0]}-{gc[1]}"))
     for day in out:
         out[day].sort()

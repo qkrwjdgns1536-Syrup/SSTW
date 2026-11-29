@@ -140,7 +140,45 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.9.2"
+APP_VERSION = "2.9.3"
+
+
+def tw_detect_changes(tweek):
+    """교사 시간표 변경 감지 (쌤보드: 컴시간 알리미 연동 + 변경 강조).
+    이전 스냅샷과 비교해 바뀐 칸 {(ymd, 교시)} 반환 — 내부에 스냅샷 저장."""
+    path = os.path.join(CONFIG_DIR, "teacher_snap.json")
+    new = {d: sorted((int(p), str(s), str(c)) for p, s, c in (tweek.get(d) or []))
+           for d in (tweek or {})}
+    old, prev_changed = {}, set()
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        old = {d: sorted((int(p), str(s), str(c)) for p, s, c in v)
+               for d, v in (data.get("snap") or {}).items()}   # 정규화(튜플)
+        prev_changed = {(d, p) for d, p in data.get("changed") or []}
+    except Exception:
+        pass
+    delta = set()
+    for d in set(new) | set(old):
+        a = {(p, s, c) for p, s, c in (old.get(d) or [])}
+        b = {(p, s, c) for p, s, c in (new.get(d) or [])}
+        for p, _s, _c in (a ^ b):
+            delta.add((d, p))
+    if not old:                 # 첫 스냅샷 — 비교 대상 없음 (전체 강조 방지)
+        changed = set()
+    elif new != old:
+        changed = delta         # 새로 바뀐 칸만 강조
+    else:
+        changed = prev_changed  # 유지
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"snap": new,
+                       "changed": sorted(list(x) for x in changed)},
+                      f, ensure_ascii=False)
+    except Exception:
+        pass
+    return changed
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
@@ -886,12 +924,14 @@ class Widget:
             except Exception:
                 week = None          # 실패 = None (기존 데이터 보존)
             tweek = None
+            tchg = None
             if n.get("teacher"):
                 # 컴시간 교사 시간표 — 교시별 담당 교사로 자동 구성(교체 수업 포함)
                 try:
                     import comci
                     cd = comci.fetch_timetable(n.get("comci_school"))
                     _m, tweek, _mi = comci.teacher_week(cd, n["teacher"])
+                    tchg = comci.changed_week(cd, n["teacher"])   # 변경 교시 (데이터 내장)
                     if not tweek:
                         tweek = None
                 except Exception:
@@ -903,12 +943,12 @@ class Widget:
                     tweek = None
             try:
                 self.root.after_idle(
-                    lambda: self._neis_apply(ymd, data, week, tweek))
+                    lambda: self._neis_apply(ymd, data, week, tweek, tchg))
             except Exception:
                 pass
         threading.Thread(target=_work, daemon=True).start()
 
-    def _neis_apply(self, ymd, data, week=None, tweek=None):
+    def _neis_apply(self, ymd, data, week=None, tweek=None, tchg=None):
         self._neis_busy = False
         # 빈 데이터라도 "가져오기 완료"로 처리 — 창이 '가져오는 중…'에 멈추지 않도록
         self._neis_day = ymd
@@ -916,6 +956,9 @@ class Widget:
             self._tt_week = week     # 빈 결과도 반영 (성공한 조회)
         if tweek is not None:
             self._teacher_week = tweek
+            # 변경 칸 강조 — 그리드 내장 변경 데이터 우선, 없으면 스냅샷 비교 (쌤보드식)
+            snap = tw_detect_changes(tweek)
+            self._tt_changed = set(tchg) if tchg else snap
         if data:
             try:
                 self._tt_subjects = {int(k): v for k, v in (data.get("subjects") or {}).items()}
@@ -1195,6 +1238,14 @@ class Widget:
     def tick(self):
         """1초 주기(축소 동그라미 4초) — 렌더 후 다음 틱을 예약한다."""
         self._render()
+        # 쌤보드식 변경 감지 — 1시간 1회 조용히 재조회 (전력 영향 없음)
+        try:
+            if (self.cfg.get("neis") or {}).get("teacher") and \
+                    datetime.now().timestamp() - getattr(self, "_tw_check_ts", 0.0) > 3600:
+                self._tw_check_ts = datetime.now().timestamp()
+                self._neis_refresh(force=True)
+        except Exception:
+            pass
         self.root.after(4000 if getattr(self, "_circle", None) is not None else 1000, self.tick)
 
     def _place_big(self, pre, fill):
@@ -1402,9 +1453,9 @@ class NeisWindow(tk.Toplevel):
             self.tt_frame.pack(fill="both", expand=True, before=self.hint)
         mine_mode = self.view.get() == "mine"
         msg = None
-        if mine_mode and not n.get("mine"):
-            msg = ("학교 정보 설정에서 내 수업(예: 3-1 수학)을" + chr(10) +
-                   "등록하면 교사 시간표로 볼 수 있어요")
+        if mine_mode and not (n.get("mine") or n.get("teacher")):
+            msg = ("학교 정보 설정에서 교사 이름을 입력하고" + chr(10) +
+                   "[🔍 시간표 자동 찾기]를 누르면 내 시간표로 볼 수 있어요")
         ymd = datetime.now().strftime("%Y%m%d")
         if msg is None and w._neis_day != ymd:
             msg = "가져오는 중…"
@@ -1441,13 +1492,17 @@ class NeisWindow(tk.Toplevel):
                      bg=c["bg"], fg=c["muted"], width=3).grid(row=p, column=0)
             for ci, d in enumerate(days, start=1):
                 dd = week.get(d) or {}
+                chg = mine_mode and (d, p) in (getattr(w, "_tt_changed", None) or ())
                 if mine_mode:
                     items = [f"{cls} {subj}" for pp, subj, cls in dd if pp == p]
                     txt = chr(10).join(items) if items else ""
                 else:
                     txt = dd.get(p, "")
-                tk.Label(grid, text=txt, font=("Segoe UI", 8), wraplength=80,
-                         justify="center", bg=c["bg"], fg=c["fg"],
+                tk.Label(grid, text=txt,
+                         font=("Segoe UI", 8, "bold") if chg else ("Segoe UI", 8),
+                         wraplength=80,
+                         justify="center", bg=c["bg"],
+                         fg=c["accent"] if chg else c["fg"],
                          padx=1, pady=2).grid(row=p, column=ci, sticky="nsew")
         for ci in range(6):
             grid.columnconfigure(ci, weight=1)
@@ -1465,9 +1520,12 @@ class NeisWindow(tk.Toplevel):
         # 세로 길이를 내용에 맞게 줄인다 (빈 공간 X — 사용자 요청)
         need = 32 + 34 + (maxp + 1) * 24 + 46
         self.geometry(f"{self._win_w}x{max(240, min(340, need))}")
+        extra = ""
+        if mine_mode and getattr(w, "_tt_changed", None):
+            extra = f" · ★ 변경 {len(w._tt_changed)}곳"
         self.hint.config(text=f"{n.get('name', '')} · " +
                               ("내 수업" if mine_mode else
-                               f"{n.get('grade', '')}학년 {n.get('cls', '')}반"))
+                               f"{n.get('grade', '')}학년 {n.get('cls', '')}반") + extra)
 
     def _reload(self):
         self.widget._neis_refresh(force=True)
@@ -2038,6 +2096,8 @@ class SettingsWindow(tk.Toplevel):
         mrow3.pack(anchor="w", padx=14, pady=(6, 0))
         tk.Label(mrow3, text="교사 이름", font=("Segoe UI", 10)).pack(side="left")
         self._teacher_var = tk.StringVar(value=(n0.get("teacher") or ""))
+        self._teacher_saved = (n0.get("teacher") or "").strip()
+        self._teacher_var.trace_add("write", self._on_teacher_changed)
         tk.Entry(mrow3, textvariable=self._teacher_var, width=12,
                  font=("Segoe UI", 10)).pack(side="left", padx=6)
         self._btn(mrow3, "🔍 시간표 자동 찾기", self._comci_find).pack(side="left")
@@ -2069,12 +2129,30 @@ class SettingsWindow(tk.Toplevel):
             pass
 
     # -- 내 수업 (교사용) 도우미 --------------------------------------------
+    def _on_teacher_changed(self, *_):
+        """이름이 바뀌면(지우거나 교체) 그 선생님 수업 칩도 함께 비운다.
+        (사용자: 이름 지웠는데 과목이 남아 다른 이름과 중복 편성되던 문제 해결)"""
+        cur = self._teacher_var.get().strip()
+        if cur == self._teacher_saved:
+            return
+        self._teacher_saved = cur
+        self._mine_items = []
+        try:
+            ne = self.widget.cfg.setdefault("neis", {})
+            ne["mine"] = []
+            if not cur:
+                ne.pop("teacher", None)
+            save_config(self.widget.cfg)
+        except Exception:
+            pass
+        self._mine_refresh_chips()
+
     def _comci_find(self):
         """교사 이름으로 시간표 자동 구성 — 컴시간의 교시별 담당 교사 데이터 사용.
         (NEIS 에는 교사명이 없어 불가능했던 것 — 쌤보드가 쓰던 방식의 재현)"""
         name = self._teacher_var.get().strip().replace("*", "")
         if not name:
-            self.comci_status.config(text="이름을 입력하세요 (예: 임효완)", fg="#b03a3a")
+            self.comci_status.config(text="이름을 입력하세요 (예: 홍길동)", fg="#b03a3a")
             return
         self.comci_status.config(text="컴시간에서 찾는 중…", fg="#5a5f6e")
 
@@ -2113,10 +2191,10 @@ class SettingsWindow(tk.Toplevel):
                     ne = self.widget.cfg.setdefault("neis", {})
                     ne["teacher"] = matches[0]
                     ne["comci_school"] = picked["code"]
-                    for g, c, s in sorted(mine):
-                        item = (g, c, s)
-                        if item not in self._mine_items:
-                            self._mine_items.append(item)
+                    # 새 검색 = 새 편성으로 교체 (중복 편성 방지 — 사용자 요청)
+                    self._mine_items = [tuple(x) for x in sorted(mine)]
+                    ne["mine"] = [list(x) for x in self._mine_items]
+                    self._teacher_saved = self._teacher_var.get().strip()
                     self._mine_refresh_chips()
                     save_config(self.widget.cfg)
                     n_per = sum(len(v) for v in week.values())

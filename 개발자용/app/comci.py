@@ -62,17 +62,17 @@ def _session(force=False):
     token = m.group(1)
     # 난독화 층 재귀 해제
     pat = re.compile(r"\}\)\((\[\[.*?\]\])\s*,\s*(\d+)\)", re.S)
-    plain, src, seen = "", html, set()
-    for _ in range(6):
+    plain, seen = "", set()
+    for _ in range(8):
         more = False
-        for mm in pat.finditer(src):
+        for mm in pat.finditer(plain if plain else html):
             dec = _deob(mm.group(1), int(mm.group(2)))
             h = hash(dec[:100])
             if h in seen:
                 continue
             seen.add(h)
             plain += chr(10) + dec
-            if "hour-obfuscated" in dec or "hour-ajax" in dec:
+            if "obfuscated" in dec:
                 more = True
         if not more:
             break
@@ -82,10 +82,28 @@ def _session(force=False):
     parts = json.loads(km.group(1).replace("'", '"'))
     aes_hex = parts[2] + parts[1] + parts[3] + parts[0]
     xm = re.search(r"String\.fromCharCode\((48,[\d,]+)\)", plain)
-    if not xm:
-        raise RuntimeError("컴시간 디코딩키를 찾지 못했어요 (방식 변경?)")
-    xor_key = "".join(chr(int(x)) for x in xm.group(1).split(","))
-    _CACHE.update(token=token, aes=aes_hex, xor=xor_key)
+    if xm:
+        xor_key = "".join(chr(int(x)) for x in xm.group(1).split(","))
+    else:
+        # 키 표현이 변형된 경우 — 긴 숫자열 후보 중 최대 (검증은 _Dec 실측)
+        cands = re.findall(r"fromCharCode\(([\d,]{20,})\)", plain)
+        if cands:
+            xor_key = "".join(chr(int(x)) for x in max(cands, key=len).split(","))
+        else:
+            xor_key = ""   # 못 찾아도 OK — _Dec 가 실측으로 키 복원
+    # 요청 상수도 매 배포 회전 — 페이지에서 동적 추출 (구버전 fallback)
+    pr = {}
+    for key_, pat_, dflt in (
+            ("path", r"url:'\./(\d+)'", "439525"),
+            ("sp", r"var s7='([\w]+)'\+encodeURIComponent", "14183l"),
+            ("tp", r"q9lB\('([\w]+)'", "46548_"),
+            ("suf", r"btoa\(s\d\+'_?(\d+)'\)", "5141"),
+            ("div", r"var k=(\d+);var r=Math\.floor", "6436")):
+        mm = re.search(pat_, plain)
+        pr[key_] = (int(mm.group(1)) if key_ == "div" and mm
+                    else (mm.group(1) if mm else dflt))
+    _SAMPLES.clear()
+    _CACHE.update(token=token, aes=aes_hex, xor=xor_key, proto=pr)
     return token, aes_hex, xor_key
 
 
@@ -122,20 +140,26 @@ def _aes_cbc_decrypt(ct, key, iv):
 
 def _decrypt_resp(data, aes_hex):
     data = data.rstrip("\x00").strip()
-    if not (data.startswith("enc1:") or data.startswith("5141:")):
-        return data
     p = data.split(":")
-    if len(p) != 4:
-        raise RuntimeError("암호문 형식이 이상해요")
-    dec = base64.b64decode if p[0] == "5141" else bytes.fromhex
+    if len(p) != 4 or not p[0].isalnum():
+        return data                      # 암호문 아님 (오류 메시지 등)
+    dec = bytes.fromhex if p[0] == "enc1" else base64.b64decode
     iv, ct = dec(p[1]), dec(p[2])
     pt = _aes_cbc_decrypt(ct, bytes.fromhex(aes_hex), iv)
     return pt.decode("utf-8", "replace").rstrip("\x00")
 
 
+_last_req = [0.0]
+
+
 def _post(body_b64, token):
+    import time as _t
+    wait = _last_req[0] + 2.5 - _t.time()      # 요청 간격 — 레이트리밋 우호적
+    if wait > 0:
+        _t.sleep(wait)
+    _last_req[0] = _t.time()
     raw = _urlopen_post(
-        BASE + "/439525", body_b64.encode(),
+        BASE + "/" + ((_CACHE.get("proto") or {}).get("path") or "439525"), body_b64.encode(),
         {"X-Hour-Token": token,
          "Content-Type": "text/plain; charset=UTF-8"})
     return raw.decode("utf-8", "replace")
@@ -155,50 +179,103 @@ def _cmd(payload, token, aes, xor_key, uri_encode=False):
 
 
 def _cmd_json(payload, token, aes, xor_key, uri_encode=False):
-    """_cmd + JSON 파싱 — 빈/이상 응답이면 세션 갱신 후 1회 재시도,
+    """_cmd + JSON 파싱 — 서버 간헐 404/빈 응답이면 백오프 재시도,
     그래도 실패하면 사람이 읽을 수 있는 오류 (사용자: 'Expecting value' 노출 금지)."""
+    import time as _t
+
     def _parse(out):
         return json.loads(out[:out.rfind("}") + 1])
-    try:
-        return _parse(_cmd(payload, token, aes, xor_key, uri_encode=uri_encode))
-    except Exception:
+    for pause in (0, 6, 15):
+        if pause:
+            _t.sleep(pause)
         try:
-            token, aes, xor_key = _session(force=True)
             return _parse(_cmd(payload, token, aes, xor_key, uri_encode=uri_encode))
         except Exception:
-            raise RuntimeError("컴시간 서버가 응답하지 않아요 — 잠시 후 다시 시도해 주세요")
+            try:
+                token, aes, xor_key = _session(force=True)
+            except Exception:
+                pass
+    raise RuntimeError("컴시간 서버가 응답하지 않아요 — 잠시 후 다시 시도해 주세요")
 
 
 # -- 공개 API --------------------------------------------------------------
+_SAMPLES = []      # 디코딩 표본 공유 (키 실측 복원용)
+
+
 class _Dec:
-    """w4lg — 문자열 필드 디코딩(base64+XOR+EUC-KR), 실패 시 원문."""
+    """w4lg — 문자열 필드 디코딩(base64+XOR+EUC-KR).
+    XOR 키는 표본 실측으로 복원 — 서버가 키 표현을 바꿔도 적응. 실패 시 원문."""
 
     def __init__(self, xor_key):
-        self.kb = xor_key.encode()
+        self.kb = (xor_key or "").encode()
 
     def __call__(self, data):
         if data is None or data == "":
             return ""
         if not isinstance(data, str):
             return str(data)
+        _SAMPLES.append(data)
+        if len(_SAMPLES) > 120:
+            del _SAMPLES[:60]
+        kb = self.kb or self._crack()
+        if not kb:
+            return data
         try:
-            a2 = base64.b64decode(data)
-            return bytes(b ^ self.kb[i % len(self.kb)]
-                         for i, b in enumerate(a2)).decode("euc-kr", "replace")
+            enc = base64.b64decode(data)
+            out = bytes(enc[i] ^ kb[i % len(kb)] for i in range(len(enc)))
+            return out.decode("euc-kr")
         except Exception:
-            return str(data)
+            return data
+
+    def _crack(self):
+        """표본의 바이트 분포로 XOR 키 실측 복원 — 위치별 스코어링."""
+        raws = []
+        for s in _SAMPLES:
+            try:
+                raws.append(base64.b64decode(s))
+            except Exception:
+                pass
+        if len(raws) < 4:
+            return b""
+        keylen = 12          # 관측된 키 길이 (구/신 키 모두 12)
+        cov = [0] * keylen
+        for r in raws:
+            for j in range(len(r)):
+                cov[j % keylen] += 1
+        if any(c == 0 for c in cov):
+            return b""       # 미관측 위치 있으면 오검출 위험 — 보류
+        key = bytearray(keylen)
+        for i in range(keylen):
+            hist = [0] * 256
+            for r in raws:
+                for j in range(i, len(r), keylen):
+                    hist[r[j]] += 1
+            best_k, best_score = 0, -1
+            for k in range(256):
+                sc = 0
+                for b in range(256):
+                    if not hist[b]:
+                        continue
+                    d = b ^ k
+                    sc += hist[b] * (1 if (0x20 <= d < 0x7F or 0x81 <= d <= 0xFE) else -3)
+                if sc > best_score:
+                    best_score, best_k = sc, k
+            key[i] = best_k
+        return bytes(key)
 
 
 def school_search(name):
     """학교 검색 → [{"region","name","code"}]"""
     token, aes, xor_key = _session()
-    j = _cmd_json("14183l" + urllib.parse.quote(name) + "_5141", token, aes, xor_key,
-                  uri_encode=True)
+    pr = _CACHE.get("proto") or {}
+    j = _cmd_json(f"{pr.get('sp', '14183l')}" + urllib.parse.quote(name) +
+                  f"_{pr.get('suf', '5141')}", token, aes, xor_key, uri_encode=True)
     dec = _Dec(xor_key)
+    div = int(pr.get("div") or 6436)
     res = []
     for row in j.get("학교검색", []):
         try:
-            idx = int(row[0]) // 6436 + 2
+            idx = int(row[0]) // div + 2
             code = int(dec(row[idx]))
             res.append({"region": dec(row[1]), "name": dec(row[2]), "code": code})
         except Exception:
@@ -206,17 +283,100 @@ def school_search(name):
     return res
 
 
+def _is_grid(v):
+    """시간표 격자 판별 — [학급수, [반수, [요일수, [교시수, 값...]]]] 4중 구조."""
+    try:
+        return (isinstance(v, list) and isinstance(v[0], int)
+                and isinstance(v[1], list) and isinstance(v[1][1], list)
+                and isinstance(v[1][1][1], list)
+                and isinstance(v[1][1][1][1], (int, str)))
+    except (IndexError, TypeError):
+        return False
+
+
+def _grid_cells(g):
+    """격자 → [((학년,반,요일,교시), 값)]"""
+    out = []
+    for gi in range(1, len(g)):
+        gg = g[gi]
+        if not isinstance(gg, list):
+            continue
+        for ci in range(1, len(gg)):
+            cc = gg[ci]
+            if not isinstance(cc, list):
+                continue
+            for di in range(1, len(cc)):
+                dd = cc[di]
+                if not isinstance(dd, list):
+                    continue
+                for pi in range(1, len(dd)):
+                    out.append(((gi, ci, di, pi), dd[pi]))
+    return out
+
+
+def _split_fields(j):
+    """필드명이 배포마다 회전 — 구조로 식별 (쌤보드 방식).
+    반환: {names, subjects, grid, grid_ref, week_base} (못 찾으면 None)"""
+    names = subjects = week_base = None
+    grids = []
+    for k, v in j.items():
+        if k.startswith("_"):
+            continue
+        if isinstance(v, list) and v:
+            if all(isinstance(x, str) for x in v):
+                # ['', '이름', ...] = 교사명 배열
+                if v[0] == "" and sum(1 for x in v[1:] if x) \
+                        >= max(3, (len(v) - 1) // 2):
+                    names = v
+            elif isinstance(v[0], int) and all(isinstance(x, str) for x in v[1:]):
+                subjects = v          # [과목수, '암호문', ...]
+            elif _is_grid(v):
+                cells = _grid_cells(v)
+                if any(isinstance(x, str) and re.match(r"^\d+_", x) for _c, x in cells):
+                    continue          # 강의실 격자 제외
+                grids.append(v)
+        elif isinstance(v, str) and re.match(r"^\d{4}-\d{2}-\d{2}$", v):
+            week_base = v
+    cur = ref = None
+    marked = [g for g in grids
+              if any(isinstance(x, str) and x.startswith(">")
+                     for _c, x in _grid_cells(g))]
+    if marked:                       # '>' 표시 = 변경 반영본 (쌤보드 방식)
+        cur = marked[0]
+        ref = next((g for g in grids if g is not cur), None)
+    elif grids:
+        cur = grids[0]
+        ref = grids[1] if len(grids) > 1 else None
+    return {"names": names, "subjects": subjects, "grid": cur,
+            "grid_ref": ref, "week_base": week_base}
+
+
 def fetch_timetable(code):
-    """학교 시간표 원본(dict) — 문자열 필드는 디코딩됨."""
+    """학교 시간표 (구조 기반 파싱 — 필드명 회전에 안 깨짐, 쌤보드 방식)."""
     token, aes, xor_key = _session()
-    j = _cmd_json(f"46548_{int(code)}_0_1_5141", token, aes, xor_key)
+    pr = _CACHE.get("proto") or {}
+    j = _cmd_json(f"{pr.get('tp', '46548_')}{int(code)}_0_1_{pr.get('suf', '5141')}",
+                  token, aes, xor_key)
     dec = _Dec(xor_key)
-    for k in ("AUD886", "SER497", "IIN623", "OOR450", "학교명", "지역명"):
-        v = j.get(k)
-        if isinstance(v, list):
-            j[k] = [dec(x) for x in v]
-        elif isinstance(v, str):
+    # 문자열 필드 디코딩 (암호문 아니면 원문 유지)
+    for k, v in list(j.items()):
+        if k.startswith("_"):
+            continue
+        if isinstance(v, str):
             j[k] = dec(v)
+        elif isinstance(v, list) and v:
+            j[k] = [dec(x) if isinstance(x, str) else x for x in v]
+    f = _split_fields(j)
+    if f["names"]:
+        j["AUD886"] = f["names"]        # 하위호환 별칭 (teacher_week 재사용)
+    if f["subjects"]:
+        j["SER497"] = f["subjects"]
+    if f["grid"]:
+        j["FRA521"] = f["grid"]
+    if f["grid_ref"] is not None:
+        j["_grid_ref"] = f["grid_ref"]
+    if f["week_base"]:
+        j["OOR450"] = f["week_base"]
     j["_raw"] = True
     return j
 
@@ -273,3 +433,38 @@ def teacher_week(data, name):
                     week.setdefault(ymd, []).append((p, subj, f"{g}-{c}"))
                     mine.add((str(g), str(c), subj))
     return matches, week, mine
+
+
+def changed_week(data, name):
+    """교사의 변경 교시 {(ymd, 교시)} — '>' 표시 + 구/신 그리드 차이.
+    (쌤보드: 컴시간알리미 시간표 변경 연동 + 변경 강조)"""
+    names = data.get("AUD886") or []
+    key = name.replace("*", "").strip()
+    matches = [n for n in names if n and key and n.replace("*", "").strip() == key]
+    if not matches:
+        matches = [n for n in names if n and key and key in n.replace("*", "")]
+    if not matches:
+        return set()
+    tidx = {i for i, n in enumerate(names) if n in matches}
+    base = data.get("OOR450") or ""
+    try:
+        mon = datetime.datetime.strptime(base, "%Y-%m-%d").date()
+    except Exception:
+        return set()
+    grid = data.get("FRA521") or []
+    ref = data.get("_grid_ref") or []
+    out = set()
+    for (g, c, d, p), v in _grid_cells(grid):
+        got = _cell(v)
+        if not got or got[0] not in tidx:
+            continue
+        marked = isinstance(v, str) and v.startswith(">")
+        old = None
+        try:
+            old = _cell(ref[g][c][d][p])
+        except (IndexError, KeyError, TypeError):
+            pass
+        if marked or (old is not None and old != got):
+            ymd = (mon + datetime.timedelta(days=d - 1)).strftime("%Y%m%d")
+            out.add((ymd, p))
+    return out
