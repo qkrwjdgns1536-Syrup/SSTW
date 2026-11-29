@@ -2,7 +2,7 @@
 ; 빌드: build.bat 또는 "ISCC installer.iss"
 
 #define MyAppName "SSTW"
-#define MyAppVersion "2.6.0"
+#define MyAppVersion "2.7.0"
 #define MyAppPublisher "Schedule Timer Widget"
 #define MyAppExeName "SSTW.exe"
 
@@ -15,7 +15,8 @@ DefaultDirName={autopf}\SSTW
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=..
-OutputBaseFilename=SSTW-설치
+; 설치 파일 이름은 영문 필수 — 한글 파일명은 Inno {srcexe} 확장에서 깨진다(교훈)
+OutputBaseFilename=SSTW-setup
 SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
@@ -81,7 +82,12 @@ begin
     // (자식은 alreadySilent 가드로 진짜 설치를 수행 — 재귀 없음)
     // /TASKS="" → 기존 바로가기·시작프로그램 설정을 그대로 보존
     srcexe := ExpandConstant('{srcexe}');
-    Exec(srcexe, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=""',
+    // 설치 프로세스 자신의 재실행은 보안 정책으로 막히는 경우가 있어
+    // cmd 를 거쳐 분리 실행한다 (start = 새 프로세스 그룹)
+    // 설치 프로세스 자신의 재실행은 보안 정책으로 막힐 수 있어
+    // cmd 를 거쳐 분리 실행한다 (start = 새 프로세스 그룹)
+    // ※ 설치 파일 이름은 영문 필수 — 한글 파일명은 경로가 깨져 실행이 거부된다
+    Exec('cmd.exe', '/C start "" "' + srcexe + '" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=""',
          '', SW_HIDE, ewNoWait, rc);
     Result := False;
   end;

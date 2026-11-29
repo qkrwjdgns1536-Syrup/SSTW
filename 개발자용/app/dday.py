@@ -20,23 +20,23 @@ DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
                         "SSTW")
 DATA_PATH = os.path.join(DATA_DIR, "ddays.json")
 
-WIN_BG = "#fdf3a0"          # 메모(포스트잇) 패밀리 색 — 위젯 느낌
-LIST_BG = "#fdf3a0"
-HEADER_BG = "#f7e177"
-BORDER = "#d9c862"
-ACCENT = "#2f6fe0"
-TEXT = "#3a3426"
-MUTE = "#93824d"
-PAST = "#b0a06a"
+WIN_BG = "#dcecf7"          # 하늘색 패밀리 — 메모(노랑)와 구분되는 위젯 느낌
+LIST_BG = "#dcecf7"
+HEADER_BG = "#c4dcee"
+BORDER = "#a9c6dd"
+ACCENT = "#2f6fa8"
+TEXT = "#22374a"
+MUTE = "#6b8299"
+PAST = "#8fa6b8"
 TODAY = "#d93025"
-ROW_ALT = "#fbe98c"
+ROW_ALT = "#cfe4f2"
 
 FONT = ("Segoe UI", 10)
 FONT_D = ("Segoe UI", 18, "bold")     # D-42 큰 글씨
 FONT_TITLE = ("Segoe UI", 11, "bold")
 FONT_HEAD = ("Segoe UI", 11, "bold")
 
-MIN_W, MIN_H = 340, 420
+MIN_W, MIN_H = 420, 230   # 더 줄일 수 있게 (사용자 요청)
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -395,7 +395,7 @@ class DdayWindow(tk.Toplevel):
         except Exception:
             pass
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"360x460+{max(8, sw - 420)}+{max(8, sh // 2 - 260)}")
+        self.geometry(f"440x360+{max(8, sw - 500)}+{max(8, sh // 2 - 220)}")
         self.minsize(MIN_W, MIN_H)
 
         # -- 헤더 (📌 고정 / 드래그 이동 / ✕ 닫기) -------------------------
@@ -406,7 +406,7 @@ class DdayWindow(tk.Toplevel):
                                 font=("Segoe UI", 12), cursor="hand2", padx=4)
         self.pin_lbl.pack(side="left", fill="y")
         self.pin_lbl.bind("<Button-1>", self._toggle_pin)
-        head_lbl = tk.Label(self.header, text="📅 D-Day", bg=HEADER_BG,
+        head_lbl = tk.Label(self.header, text="D-Day", bg=HEADER_BG,
                             fg=TEXT, font=FONT_HEAD, padx=4)
         head_lbl.pack(side="left", fill="y")
         x_lbl = tk.Label(self.header, text="✕", bg=HEADER_BG, fg=MUTE,
@@ -420,19 +420,21 @@ class DdayWindow(tk.Toplevel):
         # -- 입력 행: 제목 + 날짜 + 추가 ---------------------------------
         top = tk.Frame(self, bg=WIN_BG, padx=8, pady=6)
         top.pack(fill="x")
-        self.ent_title = tk.Entry(top, font=FONT, relief="flat", bd=0,
-                                  bg=WIN_BG, fg=TEXT,
+        self.ent_title = tk.Entry(top, font=FONT,
+                                  bg="#eef6fc", fg=TEXT,
                                   insertbackground=TEXT,
+                                  relief="solid", bd=1,
                                   highlightthickness=1,
-                                  highlightbackground=MUTE)
-        self.ent_title.pack(side="left", fill="x", expand=True, padx=(0, 4),
+                                  highlightbackground=BORDER)
+        self.ent_title.pack(side="left", fill="x", expand=True, padx=(2, 6),
                             ipady=4)
         _placeholder(self.ent_title, "이름 (예: 겨울방학식)", MUTE)
-        self.ent_date = tk.Entry(top, font=FONT, width=11, relief="flat", bd=0,
-                                 bg=WIN_BG, fg=TEXT, insertbackground=TEXT,
+        self.ent_date = tk.Entry(top, font=FONT, width=11,
+                                 bg="#eef6fc", fg=TEXT, insertbackground=TEXT,
+                                 relief="solid", bd=1,
                                  highlightthickness=1,
-                                 highlightbackground=MUTE)
-        self.ent_date.pack(side="left", padx=(0, 4), ipady=4)
+                                 highlightbackground=BORDER)
+        self.ent_date.pack(side="left", padx=(0, 6), ipady=4)
         _placeholder(self.ent_date, "2027-01-07", MUTE)
         self.ent_date.bind("<KeyRelease>", self._auto_hyphen)
         self.cal_btn = tk.Button(top, text="📅", font=FONT, bd=0, relief="flat",
@@ -446,7 +448,7 @@ class DdayWindow(tk.Toplevel):
         btn_add.pack(side="left")
         try:
             import ime_fix
-            ime_fix.install(self.ent_title, WIN_BG, TEXT, FONT)
+            ime_fix.install(self.ent_title, "#eef6fc", TEXT, FONT)
         except Exception:
             pass
         self.ent_title.bind("<Return>", lambda e: self.add_from_input())
@@ -498,8 +500,9 @@ class DdayWindow(tk.Toplevel):
         if self.cal is not None and self.cal.winfo_exists():
             self.cal.destroy()
             self.cal = None
-            self.geometry(f"{self.winfo_width()}x460")
+            self.geometry(f"{self.winfo_width()}x{getattr(self, '_h_keep', 360)}")
             return
+        self._h_keep = max(self.winfo_height(), 230)
         c = CalendarFrame(self, on_pick=self._pick_date,
                           bg=WIN_BG, fg=TEXT, accent=ACCENT, mute=MUTE)
         c._widget_ref = getattr(self, "widget_ref", None)
@@ -514,7 +517,7 @@ class DdayWindow(tk.Toplevel):
         if self.cal is not None:
             self.cal.destroy()
             self.cal = None
-            self.geometry(f"{self.winfo_width()}x460")
+            self.geometry(f"{self.winfo_width()}x{getattr(self, '_h_keep', 360)}")
         self.ent_date.focus_set()
 
 

@@ -109,6 +109,29 @@ def fetch_timetable(org, code, kind, ymd, grade, cls, key=None):
     return out
 
 
+def fetch_classes(n):
+    """학교의 전체 학급 목록 → [(학년, 반), ...] (classInfo — 학급 자동 스캔)."""
+    out = set()
+    try:
+        rows = _get_paged("classInfo", {
+            "ATPT_OFCDC_SC_CODE": n.get("org", ""), "SD_SCHUL_CODE": n.get("code", ""),
+            "AY": str(datetime.date.today().year)}, n.get("key") or None)
+        for x in rows:
+            g = (x.get("GRADE") or "").strip()
+            c = (x.get("CLASS_NM") or "").strip()
+            if g and c:
+                out.add((g, c))
+    except Exception:
+        pass
+    if not out:      # 백업: 1~3학년 × 1~20반 (일반적인 학교 규모)
+        for g in ("1", "2", "3"):
+            for c in range(1, 21):
+                out.add((g, str(c)))
+    return sorted(out, key=lambda t: (int(t[0]) if t[0].isdigit() else 0,
+                                      int(t[1]) if t[1].isdigit() else 0))
+
+
+
 def test_connection(n):
     """학교 설정이 실제로 동작하는지 확인 — (성공여부, 안내문).
     오늘이 주말/방학이면 가까운 평일을 찾아 확인한다."""
@@ -126,8 +149,9 @@ def test_connection(n):
             except Exception as ex:
                 return False, f"연결 실패: {ex}"
             if tt or meal:
+                warn = "" if n.get("key") else " — 인증키 없음! (6·7교시가 안 나올 수 있어요)"
                 return True, (f"연결 정상! ({d.strftime('%m-%d')}) "
-                              f"시간표 {len(tt)}개 · 급식 {'있음' if meal else '없음'}")
+                              f"시간표 {len(tt)}개 · 급식 {'있음' if meal else '없음'}{warn}")
         d += datetime.timedelta(days=1)
     return True, "연결은 되지만 최근 평일에 데이터가 없어요 (방학?)"
 
