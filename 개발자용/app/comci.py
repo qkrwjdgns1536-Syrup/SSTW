@@ -154,6 +154,21 @@ def _cmd(payload, token, aes, xor_key, uri_encode=False):
     return out
 
 
+def _cmd_json(payload, token, aes, xor_key, uri_encode=False):
+    """_cmd + JSON 파싱 — 빈/이상 응답이면 세션 갱신 후 1회 재시도,
+    그래도 실패하면 사람이 읽을 수 있는 오류 (사용자: 'Expecting value' 노출 금지)."""
+    def _parse(out):
+        return json.loads(out[:out.rfind("}") + 1])
+    try:
+        return _parse(_cmd(payload, token, aes, xor_key, uri_encode=uri_encode))
+    except Exception:
+        try:
+            token, aes, xor_key = _session(force=True)
+            return _parse(_cmd(payload, token, aes, xor_key, uri_encode=uri_encode))
+        except Exception:
+            raise RuntimeError("컴시간 서버가 응답하지 않아요 — 잠시 후 다시 시도해 주세요")
+
+
 # -- 공개 API --------------------------------------------------------------
 class _Dec:
     """w4lg — 문자열 필드 디코딩(base64+XOR+EUC-KR), 실패 시 원문."""
@@ -177,9 +192,8 @@ class _Dec:
 def school_search(name):
     """학교 검색 → [{"region","name","code"}]"""
     token, aes, xor_key = _session()
-    out = _cmd("14183l" + urllib.parse.quote(name) + "_5141", token, aes, xor_key,
-               uri_encode=True)
-    j = json.loads(out[:out.rfind("}") + 1])
+    j = _cmd_json("14183l" + urllib.parse.quote(name) + "_5141", token, aes, xor_key,
+                  uri_encode=True)
     dec = _Dec(xor_key)
     res = []
     for row in j.get("학교검색", []):
@@ -195,8 +209,7 @@ def school_search(name):
 def fetch_timetable(code):
     """학교 시간표 원본(dict) — 문자열 필드는 디코딩됨."""
     token, aes, xor_key = _session()
-    out = _cmd(f"46548_{int(code)}_0_1_5141", token, aes, xor_key)
-    j = json.loads(out[:out.rfind("}") + 1])
+    j = _cmd_json(f"46548_{int(code)}_0_1_5141", token, aes, xor_key)
     dec = _Dec(xor_key)
     for k in ("AUD886", "SER497", "IIN623", "OOR450", "학교명", "지역명"):
         v = j.get(k)

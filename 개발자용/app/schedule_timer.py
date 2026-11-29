@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.9.1"
+APP_VERSION = "2.9.2"
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
@@ -1279,14 +1279,15 @@ class NeisWindow(tk.Toplevel):
         self._win_w = win_w
         # 타이머 바로 아래에 배치 — 클릭한 곳에서 항상 보이게 (사용자: '안 보인다')
         try:
-            px, py = widget.winfo_x(), widget.winfo_y()
-            ph = widget.winfo_height()
+            # 타이머(루트) 창 기준 배치 — 바로 아래에 붙듯이 (사용자: '너무 멀리')
+            px, py = self.root.winfo_x(), self.root.winfo_y()
+            ph = self.root.winfo_height()
         except Exception:
             px, py, ph = (sw - win_w) // 2, sh // 2 - 190, 200
         if mode == "tt":
-            wx, wy = px, py + ph + 8
+            wx, wy = px, py + ph + 8          # 타이머 바로 아래 (같은 왼쪽 정렬)
         else:
-            wx, wy = px + 430 + 8, py + ph + 8   # 급식은 시간표 옆
+            wx, wy = px + 430 + 8, py + ph + 8   # 급식은 시간표 오른쪽
         if wy + 300 > sh - 8:      # 아래가 화면 밖이면 타이머 위로
             wy = max(8, py - 308)
         wx = max(8, min(wx, sw - win_w - 8))
@@ -2255,7 +2256,7 @@ class SettingsWindow(tk.Toplevel):
         for c in self._mine_chips.winfo_children():
             c.destroy()
         if not self._mine_items:
-            tk.Label(self._mine_chips, text="아직 없어요 — 위에서 학급·과목을 골라 추가해 주세요",
+            tk.Label(self._mine_chips, text="아직 없어요 — 교사 이름 입력 후 [🔍 시간표 자동 찾기]를 눌러 주세요",
                      font=("Segoe UI", 9), fg="#8a8f9e").pack(side="left")
             return
         for item in self._mine_items:
