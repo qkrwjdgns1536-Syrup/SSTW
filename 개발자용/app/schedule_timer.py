@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.8.0"
+APP_VERSION = "2.9.0"
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
@@ -824,9 +824,12 @@ class Widget:
         if DdayWindow is None or self.dday_store is None:
             return
         if self.dday_win is not None and self.dday_win.winfo_exists():
+            if datetime.now().timestamp() - getattr(self, "_dday_ts", 0) < 0.8:
+                return   # 이중 클릭 바운스
             self.dday_win.destroy()
             self.dday_win = None
             return
+        self._dday_ts = datetime.now().timestamp()
         self.dday_win = DdayWindow(self.root, self.dday_store,
                                    confirm=messagebox.askyesno,
                                    widget_ref=self)
@@ -886,7 +889,17 @@ class Widget:
             except Exception:
                 week = None          # 실패 = None (기존 데이터 보존)
             tweek = None
-            if n.get("mine"):
+            if n.get("teacher"):
+                # 컴시간 교사 시간표 — 교시별 담당 교사로 자동 구성(교체 수업 포함)
+                try:
+                    import comci
+                    cd = comci.fetch_timetable(n.get("comci_school"))
+                    _m, tweek, _mi = comci.teacher_week(cd, n["teacher"])
+                    if not tweek:
+                        tweek = None
+                except Exception:
+                    tweek = None
+            if tweek is None and n.get("mine"):
                 try:
                     tweek = neis.get_teacher_week(n, ymd, force=force)
                 except Exception:
@@ -933,6 +946,8 @@ class Widget:
         ref = "_tt_win" if mode == "tt" else "_meal_win"
         win = getattr(self, ref, None)
         if win is not None and win.winfo_exists():
+            if datetime.now().timestamp() - (getattr(self, "_neis_toggle_ts", {}) or {}).get(mode, 0) < 0.8:
+                return   # 이중 클릭 바운스 — 열자마자 닫히지 않게 ('안 뜸' 방지)
             win.destroy()          # 한 번 더 누르면 닫힘 (토글 — 사용자 요청)
             setattr(self, ref, None)
             return
@@ -953,6 +968,8 @@ class Widget:
         try:
             win = NeisWindow(self.root, self, mode)
             setattr(self, ref, win)
+            self._neis_toggle_ts = {**getattr(self, "_neis_toggle_ts", {}),
+                                    mode: datetime.now().timestamp()}
         except Exception as e:
             messagebox.showerror("시간표", f"창을 여는 중 오류가 생겼어요{chr(10)}{e}",
                                  parent=self.root)
@@ -2036,6 +2053,19 @@ class SettingsWindow(tk.Toplevel):
         self._btn(mrow2, "추가", self._manual_class_add).pack(side="left")
         tk.Label(mrow2, text="(학급이 안 나오면 여기에 입력 — 예: 1-5)",
                  font=("Segoe UI", 8), fg="#8a8f9e").pack(side="left", padx=6)
+        # 교사 이름 자동 찾기 — 컴시간(교시별 담당 교사)으로 내 시간표 자동 구성
+        mrow3 = tk.Frame(f)
+        mrow3.pack(anchor="w", padx=14, pady=(6, 0))
+        tk.Label(mrow3, text="👨‍🏫 교사 이름 자동 찾기:", font=("Segoe UI", 9)).pack(side="left")
+        self._teacher_var = tk.StringVar(value=(n0.get("teacher") or ""))
+        tk.Entry(mrow3, textvariable=self._teacher_var, width=10,
+                 font=("Segoe UI", 9)).pack(side="left", padx=4)
+        self._btn(mrow3, "🔍 시간표 자동 찾기", self._comci_find).pack(side="left")
+        self.comci_status = tk.Label(
+            mrow3,
+            text="(이름만 넣으면 컴시간에서 내 시간표를 자동으로 채워요 — 학급·과목 입력 불필요!)",
+            font=("Segoe UI", 8), fg="#8a8f9e")
+        self.comci_status.pack(side="left", padx=(6, 0))
         self._mine_items = [tuple(x) for x in (n0.get("mine") or [])]
         self._mine_chips = tk.Frame(f)
         self._mine_chips.pack(anchor="w", padx=14, pady=(2, 0))
@@ -2073,6 +2103,69 @@ class SettingsWindow(tk.Toplevel):
         threading.Thread(target=self._scan_classes, daemon=True).start()
 
     # -- 내 수업 (교사용) 도우미 --------------------------------------------
+    def _comci_find(self):
+        """교사 이름으로 시간표 자동 구성 — 컴시간의 교시별 담당 교사 데이터 사용.
+        (NEIS 에는 교사명이 없어 불가능했던 것 — 쌤보드가 쓰던 방식의 재현)"""
+        name = self._teacher_var.get().strip().replace("*", "")
+        if not name:
+            self.comci_status.config(text="이름을 입력하세요 (예: 임효완)", fg="#b03a3a")
+            return
+        self.comci_status.config(text="컴시간에서 찾는 중…", fg="#5a5f6e")
+
+        def _ui(fn):
+            try:
+                self.after_idle(fn)
+            except RuntimeError:
+                pass
+
+        def _work():
+            try:
+                import comci
+                n = dict(self.widget.cfg.get("neis") or {})
+                school = n.get("name") or self.school_var.get().strip()
+                if not school:
+                    _ui(lambda: self.comci_status.config(
+                        text="먼저 학교를 검색해 저장해 주세요", fg="#b03a3a"))
+                    return
+                picked, matches, week, mine = None, [], {}, set()
+                for h in comci.school_search(school)[:4]:
+                    try:
+                        data = comci.fetch_timetable(h["code"])
+                        m, w, mi = comci.teacher_week(data, name)
+                    except Exception:
+                        continue
+                    if m:
+                        picked, matches, week, mine = h, m, w, mi
+                        break
+                if not picked:
+                    _ui(lambda: self.comci_status.config(
+                        text=f"✗ '{name}' 선생님을 찾지 못했어요 — 컴시간 등록 이름과 같은지 확인",
+                        fg="#b03a3a"))
+                    return
+
+                def _apply():
+                    ne = self.widget.cfg.setdefault("neis", {})
+                    ne["teacher"] = matches[0]
+                    ne["comci_school"] = picked["code"]
+                    for g, c, s in sorted(mine):
+                        item = (g, c, s)
+                        if item not in self._mine_items:
+                            self._mine_items.append(item)
+                    self._mine_refresh_chips()
+                    save_config(self.widget.cfg)
+                    n_per = sum(len(v) for v in week.values())
+                    extra = (f" (동명 {len(matches)}명 — '{matches[0]}' 적용)"
+                             if len(matches) > 1 else "")
+                    self.comci_status.config(
+                        text=f"✓ {matches[0]} 선생님 — 주 {n_per}교시 자동 구성! "
+                             f"({picked['region']} {picked['name']}){extra}",
+                        fg="#2c6e49")
+                _ui(_apply)
+            except Exception as e:
+                _ui(lambda e=e: self.comci_status.config(
+                    text=f"✗ 컴시간 연결 실패 — {e}", fg="#b03a3a"))
+        threading.Thread(target=_work, daemon=True).start()
+
     def _check_key(self):
         """입력한 인증키가 진짜인지 실제 API 호출로 확인 — 사용자의 궁금증 해소용."""
         key = self.neiskey_var.get().strip()
@@ -2356,8 +2449,8 @@ class SettingsWindow(tk.Toplevel):
             n_new.update({"org": h["org"], "code": h["code"], "kind": h["kind"],
                           "name": h["name"]})
         else:
-            # 검색 없이 저장한 경우 — 기존 학교 코드 유지(이름만 갱신)
-            for k in ("org", "code", "kind"):
+            # 검색 없이 저장한 경우 — 기존 학교 코드·컴시간 정보 유지
+            for k in ("org", "code", "kind", "teacher", "comci_school"):
                 if k in n_old:
                     n_new[k] = n_old[k]
         self.widget.cfg["neis"] = n_new
