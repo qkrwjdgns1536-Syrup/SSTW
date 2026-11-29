@@ -53,6 +53,52 @@ def _gh(args):
         return None
 
 
+def _urlopen_post(url, data, headers=None):
+    """WinINet HTTP POST — data: bytes → 응답 bytes.
+    (urllib 는 hashlib 이라 설치본에서 못 쓴다 — comci 도 이것만 사용)"""
+    import urllib.parse as _up
+    u = _up.urlparse(url)
+    hdrs = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+    inet = _wininet.InternetOpenA(b"SSTW", _INTERNET_OPEN_TYPE_PRECONFIG,
+                                  None, None, 0)
+    if not inet:
+        raise RuntimeError("InternetOpen failed")
+    try:
+        port = u.port or (443 if u.scheme == "https" else 80)
+        hconn = _wininet.InternetConnectA(inet, u.hostname.encode(), port,
+                                          None, None, 3, 0, 0)
+        if not hconn:
+            raise RuntimeError("connect failed: " + str(u.hostname))
+        try:
+            flags = (_INTERNET_FLAG_RELOAD | _INTERNET_FLAG_NO_CACHE_WRITE
+                     | _INTERNET_FLAG_NO_UI)
+            hreq = _wininet.HttpOpenRequestA(hconn, b"POST",
+                                            (u.path or "/").encode(),
+                                            None, None, None, flags, 0)
+            if not hreq:
+                raise RuntimeError("request failed")
+            try:
+                if not _wininet.HttpSendRequestA(
+                        hreq, hdrs.encode(), len(hdrs.encode()), data, len(data)):
+                    raise RuntimeError("send failed")
+                buf = ctypes.create_string_buffer(65536)
+                got = wintypes.DWORD()
+                chunks = []
+                while True:
+                    ok = _wininet.InternetReadFile(hreq, buf, 65536,
+                                                   ctypes.byref(got))
+                    if not ok or got.value == 0:
+                        break
+                    chunks.append(buf.raw[:got.value])
+                return b"".join(chunks)
+            finally:
+                _wininet.InternetCloseHandle(hreq)
+        finally:
+            _wininet.InternetCloseHandle(hconn)
+    finally:
+        _wininet.InternetCloseHandle(inet)
+
+
 def _urlopen(url, token=None, accept=None, out_path=None):
     """WinINet HTTP GET — 성공 시 본문 bytes (out_path 지정 시 파일로 저장)."""
     headers = ""

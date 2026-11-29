@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.9.0"
+APP_VERSION = "2.9.1"
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
@@ -824,12 +824,9 @@ class Widget:
         if DdayWindow is None or self.dday_store is None:
             return
         if self.dday_win is not None and self.dday_win.winfo_exists():
-            if datetime.now().timestamp() - getattr(self, "_dday_ts", 0) < 0.8:
-                return   # 이중 클릭 바운스
             self.dday_win.destroy()
             self.dday_win = None
             return
-        self._dday_ts = datetime.now().timestamp()
         self.dday_win = DdayWindow(self.root, self.dday_store,
                                    confirm=messagebox.askyesno,
                                    widget_ref=self)
@@ -946,9 +943,7 @@ class Widget:
         ref = "_tt_win" if mode == "tt" else "_meal_win"
         win = getattr(self, ref, None)
         if win is not None and win.winfo_exists():
-            if datetime.now().timestamp() - (getattr(self, "_neis_toggle_ts", {}) or {}).get(mode, 0) < 0.8:
-                return   # 이중 클릭 바운스 — 열자마자 닫히지 않게 ('안 뜸' 방지)
-            win.destroy()          # 한 번 더 누르면 닫힘 (토글 — 사용자 요청)
+            win.destroy()          # 한 번 더 누르면 닫힘 (1+1 토글 — 사용자 요청)
             setattr(self, ref, None)
             return
         if not (n.get("org") and n.get("code")):
@@ -968,8 +963,7 @@ class Widget:
         try:
             win = NeisWindow(self.root, self, mode)
             setattr(self, ref, win)
-            self._neis_toggle_ts = {**getattr(self, "_neis_toggle_ts", {}),
-                                    mode: datetime.now().timestamp()}
+            win.lift()
         except Exception as e:
             messagebox.showerror("시간표", f"창을 여는 중 오류가 생겼어요{chr(10)}{e}",
                                  parent=self.root)
@@ -1282,13 +1276,20 @@ class NeisWindow(tk.Toplevel):
             pass
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         win_w = 430 if mode == "tt" else 330
-        # 나란히 배치: 시간표가 왼쪽, 급식이 오른쪽 — 화면 밖으로 나가지 않게 고정
+        self._win_w = win_w
+        # 타이머 바로 아래에 배치 — 클릭한 곳에서 항상 보이게 (사용자: '안 보인다')
+        try:
+            px, py = widget.winfo_x(), widget.winfo_y()
+            ph = widget.winfo_height()
+        except Exception:
+            px, py, ph = (sw - win_w) // 2, sh // 2 - 190, 200
         if mode == "tt":
-            wx, wy = sw - win_w - 330 - 48, sh // 2 - 190
+            wx, wy = px, py + ph + 8
         else:
-            wx, wy = sw - win_w - 24, sh // 2 - 190
-        wx = max(8, min(wx, sw - win_w - 16))   # 오른쪽 잘림 방지 (✕ 가려짐 수정)
-        wy = max(8, min(wy, sh - 320))
+            wx, wy = px + 430 + 8, py + ph + 8   # 급식은 시간표 옆
+        if wy + 300 > sh - 8:      # 아래가 화면 밖이면 타이머 위로
+            wy = max(8, py - 308)
+        wx = max(8, min(wx, sw - win_w - 8))
         self.geometry(f"{win_w}x300+{wx}+{wy}")
         self.resizable(False, False)
 
@@ -1462,7 +1463,7 @@ class NeisWindow(tk.Toplevel):
         self.body.config(text=chr(10).join(lines))
         # 세로 길이를 내용에 맞게 줄인다 (빈 공간 X — 사용자 요청)
         need = 32 + 34 + (maxp + 1) * 24 + 46
-        self.geometry(f"{self.winfo_width()}x{max(240, min(340, need))}")
+        self.geometry(f"{self._win_w}x{max(240, min(340, need))}")
         self.hint.config(text=f"{n.get('name', '')} · " +
                               ("내 수업" if mine_mode else
                                f"{n.get('grade', '')}학년 {n.get('cls', '')}반"))
@@ -2008,7 +2009,6 @@ class SettingsWindow(tk.Toplevel):
                                       font=("Segoe UI", 10))
         self._school_entry.pack(side="left", padx=6)
         self._btn(srow, "검색", self._search_school).pack(side="left")
-        self._btn(srow, "연결 확인", self._test_connection).pack(side="left", padx=(6, 0))
         self.school_combo = ttk.Combobox(f, state="disabled", width=42, font=("Segoe UI", 9))
         self.school_combo.pack(anchor="w", padx=14, pady=(4, 2))
         self._school_hits = []
@@ -2027,80 +2027,45 @@ class SettingsWindow(tk.Toplevel):
         tk.Label(crow, text="분 전에 과목을 보여줘요", font=("Segoe UI", 9),
                  fg="#5a5f6e").pack(side="left")
 
-        # -- 내 수업 (교사용): 학급·과목만 고르면 교시는 자동 ------------------
+        # -- 내 수업 (교사용) — 교사 이름만 넣으면 자동 구성 --------------------
         tk.Label(f, text="내 수업 (교사용)", font=("Segoe UI", 11, "bold"),
                  ).pack(anchor="w", padx=14, pady=(16, 2))
-        tk.Label(f, text="담당 학급과 과목만 고르면 교시·요일은 NEIS 시간표에서 자동으로 채워져요",
+        tk.Label(f, text="이름만 넣으면 컴시간에서 내 시간표를 자동으로 채워요 (학급·과목 입력 불필요)",
                  font=("Segoe UI", 9), fg="#5a5f6e", wraplength=570,
                  justify="left").pack(anchor="w", padx=14)
-        mrow = tk.Frame(f)
-        mrow.pack(anchor="w", padx=14, pady=(6, 2))
-        self._mine_class = ttk.Combobox(mrow, width=8, font=("Segoe UI", 10),
-                                        state="readonly")
-        self._mine_class.set(f"{n0.get('grade', '1')}-{n0.get('cls', '1')}")
-        self._mine_class.pack(side="left")
-        self._mine_class.bind("<<ComboboxSelected>>", lambda e: self._load_class_subjects())
-        self._mine_subj = ttk.Combobox(mrow, width=12, font=("Segoe UI", 10))
-        self._mine_subj.pack(side="left", padx=(6, 0))
-        self._btn(mrow, "＋ 추가", self._mine_add).pack(side="left", padx=(6, 0))
-        self._btn(mrow, "📋 학급 불러오기", self._scan_classes).pack(side="left", padx=(6, 0))
-        # 학급 직접 추가(폴백) — 인증키 제한으로 목록이 안 나오면 여기에 입력
-        mrow2 = tk.Frame(f)
-        mrow2.pack(anchor="w", padx=14, pady=(2, 0))
-        tk.Label(mrow2, text="학급 직접 추가:", font=("Segoe UI", 9)).pack(side="left")
-        self._mine_class_add = tk.Entry(mrow2, width=8, font=("Segoe UI", 9))
-        self._mine_class_add.pack(side="left", padx=4)
-        self._btn(mrow2, "추가", self._manual_class_add).pack(side="left")
-        tk.Label(mrow2, text="(학급이 안 나오면 여기에 입력 — 예: 1-5)",
-                 font=("Segoe UI", 8), fg="#8a8f9e").pack(side="left", padx=6)
-        # 교사 이름 자동 찾기 — 컴시간(교시별 담당 교사)으로 내 시간표 자동 구성
         mrow3 = tk.Frame(f)
         mrow3.pack(anchor="w", padx=14, pady=(6, 0))
-        tk.Label(mrow3, text="👨‍🏫 교사 이름 자동 찾기:", font=("Segoe UI", 9)).pack(side="left")
+        tk.Label(mrow3, text="교사 이름", font=("Segoe UI", 10)).pack(side="left")
         self._teacher_var = tk.StringVar(value=(n0.get("teacher") or ""))
-        tk.Entry(mrow3, textvariable=self._teacher_var, width=10,
-                 font=("Segoe UI", 9)).pack(side="left", padx=4)
+        tk.Entry(mrow3, textvariable=self._teacher_var, width=12,
+                 font=("Segoe UI", 10)).pack(side="left", padx=6)
         self._btn(mrow3, "🔍 시간표 자동 찾기", self._comci_find).pack(side="left")
-        self.comci_status = tk.Label(
-            mrow3,
-            text="(이름만 넣으면 컴시간에서 내 시간표를 자동으로 채워요 — 학급·과목 입력 불필요!)",
-            font=("Segoe UI", 8), fg="#8a8f9e")
-        self.comci_status.pack(side="left", padx=(6, 0))
+        self.comci_status = tk.Label(mrow3, text="", font=("Segoe UI", 9))
+        self.comci_status.pack(side="left", padx=(8, 0))
         self._mine_items = [tuple(x) for x in (n0.get("mine") or [])]
         self._mine_chips = tk.Frame(f)
-        self._mine_chips.pack(anchor="w", padx=14, pady=(2, 0))
+        self._mine_chips.pack(anchor="w", padx=14, pady=(4, 0))
         self._mine_refresh_chips()
-        tk.Label(f, text="※ NEIS 시간표에는 교사명이 없어요(개인정보) — 교사 이름 조회는 불가능하고," + chr(10) +
-                         "　 담당 학급·과목을 고르는 방식이 가장 정확해요 (학급 시간표에서 내 수업만 걸러 보여드려요)",
-                 font=("Segoe UI", 8), fg="#8a8f9e", justify="left",
-                 wraplength=570).pack(anchor="w", padx=14, pady=(4, 0))
 
-        # -- NEIS 인증키 (거의 필수) ------------------------------------------
-        tk.Label(f, text="※ 인증키 발급 (무료, 1분): open.neis.go.kr 접속 → [활용가이드 > 인증키 신청]에서" + chr(10) +
-                         "　 구글·네이버 등 포털 계정으로 간편 로그인(회원가입 불필요) → 신청 즉시 발급 → 마이페이지에서 확인",
-                 font=("Segoe UI", 9), fg="#5a5f6e", justify="left",
-                 wraplength=570).pack(anchor="w", padx=14, pady=(10, 0))
-        tk.Label(f, text="※ 인증키가 없으면 NEIS가 결과를 5개로 잘라 보내요(샘플키) — 6·7교시가 안 보일 수 있어요!" + chr(10) +
-                         "※ 키는 개인정보가 아니지만 공개 GitHub 등에는 올리지 마세요. 노출 시 재발급하면 돼요",
-                 font=("Segoe UI", 9), fg="#b03a3a", justify="left",
-                 wraplength=570).pack(anchor="w", padx=14, pady=(2, 0))
+        # -- NEIS 인증키 (급식·학급 시간표용) --------------------------------
         krow = tk.Frame(f)
-        krow.pack(anchor="w", padx=14, pady=(6, 0))
-        tk.Label(krow, text="NEIS 인증키 (거의 필수)", font=("Segoe UI", 9, "bold")).pack(side="left")
+        krow.pack(anchor="w", padx=14, pady=(18, 0))
+        tk.Label(krow, text="NEIS 인증키", font=("Segoe UI", 10, "bold")).pack(side="left")
         self.neiskey_var = tk.StringVar(value=n0.get("key", ""))
-        tk.Entry(krow, textvariable=self.neiskey_var, width=24, show="*",
-                 font=("Segoe UI", 9)).pack(side="left", padx=6)
+        tk.Entry(krow, textvariable=self.neiskey_var, width=26, show="*",
+                 font=("Segoe UI", 10)).pack(side="left", padx=6)
         self._btn(krow, "✓ 인증 확인", self._check_key).pack(side="left")
         self.key_status = tk.Label(krow, text="", font=("Segoe UI", 9))
         self.key_status.pack(side="left", padx=(8, 0))
+        tk.Label(f, text="※ 급식·학급 시간표에 필요 — open.neis.go.kr → [활용가이드 > 인증키 신청] (무료·즉시 발급)",
+                 font=("Segoe UI", 8), fg="#5a5f6e", justify="left",
+                 wraplength=570).pack(anchor="w", padx=14, pady=(4, 0))
 
         try:
             import ime_fix
             ime_fix.install(self._school_entry, "#ffffff", "#202124", ("Segoe UI", 10))
         except Exception:
             pass
-        # 학급 목록 스캔 (백그라운드 — UI 멈춤 방지)
-        threading.Thread(target=self._scan_classes, daemon=True).start()
 
     # -- 내 수업 (교사용) 도우미 --------------------------------------------
     def _comci_find(self):
@@ -2234,12 +2199,13 @@ class SettingsWindow(tk.Toplevel):
                 return
             def _apply():
                 try:
-                    old = [str(x) for x in (self._mine_class.cget("values") or ())]
-                    merged = sorted(set(vals) | set(old))
-                    self._mine_class.config(values=merged)
-                    if vals:
-                        self._mine_class.set(vals[0])
-                        self._load_class_subjects()
+                    if hasattr(self, "_mine_class"):      # 심플 UI 에서는 없을 수 있음
+                        old = [str(x) for x in (self._mine_class.cget("values") or ())]
+                        merged = sorted(set(vals) | set(old))
+                        self._mine_class.config(values=merged)
+                        if vals:
+                            self._mine_class.set(vals[0])
+                            self._load_class_subjects()
                     if len(vals) <= 5:
                         self.key_status.config(
                             text=f"⚠ 학급 {len(vals)}개뿐 — 인증키 미입력(샘플키5건)일 수 있어요. "

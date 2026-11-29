@@ -27,7 +27,8 @@ import datetime
 import json
 import re
 import urllib.parse
-import urllib.request
+
+from updater import _urlopen, _urlopen_post   # WinINet (설치본에 hashlib 없음 — urllib 금지)
 
 BASE = "http://comci.net:4082"
 _TIMEOUT = 15
@@ -53,7 +54,7 @@ def _session(force=False):
     """토큰 + AES 키 + XOR 키 — 매번 페이지에서 추출(방식이 바뀌어도 적응)."""
     if not force and _CACHE["token"]:
         return _CACHE["token"], _CACHE["aes"], _CACHE["xor"]
-    raw = urllib.request.urlopen(BASE + "/st", timeout=_TIMEOUT).read()
+    raw = _urlopen(BASE + "/st")
     html = raw.decode("euc-kr", "replace")
     m = re.search(r"__HourRequestToken='([0-9A-Fa-f]+)'", html)
     if not m:
@@ -133,11 +134,11 @@ def _decrypt_resp(data, aes_hex):
 
 
 def _post(body_b64, token):
-    req = urllib.request.Request(
-        BASE + "/439525", data=body_b64.encode(),
-        headers={"X-Hour-Token": token,
-                 "Content-Type": "text/plain; charset=UTF-8"})
-    return urllib.request.urlopen(req, timeout=_TIMEOUT).read().decode("utf-8", "replace")
+    raw = _urlopen_post(
+        BASE + "/439525", body_b64.encode(),
+        {"X-Hour-Token": token,
+         "Content-Type": "text/plain; charset=UTF-8"})
+    return raw.decode("utf-8", "replace")
 
 
 def _cmd(payload, token, aes, xor_key, uri_encode=False):
