@@ -7,6 +7,7 @@
 """
 
 import json
+import datetime
 import os
 import urllib.parse
 
@@ -218,6 +219,84 @@ def save_cache(c):
         os.replace(tmp, CACHE_PATH)
     except Exception:
         pass
+
+
+def _week_range(ymd):
+    """보여줄 학교 주(월~금) ymd 5개 — 일요일이면 다가올 주를 보여준다."""
+    d = datetime.date(int(ymd[:4]), int(ymd[4:6]), int(ymd[6:8]))
+    mon = d - datetime.timedelta(days=d.weekday())
+    if d.weekday() == 6:            # 일요일 → 다음 주 월~금 (학교 기준)
+        mon += datetime.timedelta(days=7)
+    return [(mon + datetime.timedelta(days=i)).strftime("%Y%m%d") for i in range(5)]
+
+
+def fetch_week(org, code, kind, grade, cls, ymd, key=None):
+    """학급의 이번 주(월~금) 시간표 → {ymd: {교시:int: 과목:str}}.
+
+    날짜별 조회(검증된 방식) 5회로 주간을 구성한다.
+    """
+    out = {}
+    if not (org and code and grade and cls):
+        return out
+    for day in _week_range(ymd):
+        t = fetch_timetable(org, code, kind, day, grade, cls, key)
+        if t:
+            out[day] = t
+    return out
+
+
+def fetch_teacher_week(n, ymd, mine):
+    """교사 주간 시간표(컴시간 알리미 스타일) → {ymd: [(교시, 과목, "3-1"), ...]}.
+
+    mine=[(학년,반,과목)] 의 학급들에 대해 이번 주 수업만 모은다.
+    """
+    out = {}
+    seen = set()
+    for g, c, _subj in mine:
+        gc = (str(g), str(c))
+        if gc in seen:
+            continue
+        seen.add(gc)
+        week = fetch_week(n.get("org", ""), n.get("code", ""), n.get("kind", ""),
+                          gc[0], gc[1], ymd, n.get("key") or None)
+        for day, subs in week.items():
+            for p, subj in subs.items():
+                out.setdefault(day, []).append((p, subj, f"{gc[0]}-{gc[1]}"))
+    for day in out:
+        out[day].sort()
+    return out
+
+
+def get_week(cfg_neis, ymd, force=False, cache=None):
+    """이번 주 학급 시간표 (디스크 캐시 — 하루 최신화 기준)."""
+    if cache is None:
+        cache = load_cache()
+    mon = _week_range(ymd)[0]
+    k = "w:{}:{}-{}".format(mon, cfg_neis.get("grade", ""), cfg_neis.get("cls", ""))
+    if not force and k in cache:
+        return cache[k]
+    v = fetch_week(cfg_neis.get("org", ""), cfg_neis.get("code", ""),
+                   cfg_neis.get("kind", ""), cfg_neis.get("grade", ""),
+                   cfg_neis.get("cls", ""), ymd, cfg_neis.get("key") or None)
+    cache[k] = v
+    save_cache(cache)
+    return v
+
+
+def get_teacher_week(cfg_neis, ymd, force=False, cache=None):
+    """이번 주 교사(내 수업) 시간표 (디스크 캐시)."""
+    if cache is None:
+        cache = load_cache()
+    mon = _week_range(ymd)[0]
+    sig = ",".join(f"{g}-{c}" for g, c, _ in (cfg_neis.get("mine") or []))
+    k = f"tw:{mon}:{sig}"
+    if not force and k in cache:
+        return cache[k]
+    v = fetch_teacher_week(cfg_neis, ymd, cfg_neis.get("mine") or [])
+    cache[k] = v
+    save_cache(cache)
+    return v
+
 
 
 def get_day(cfg_neis, ymd, force=False, cache=None):

@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.6.0"
 TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 
 # ---------------------------------------------------------------------------
@@ -603,7 +603,7 @@ class Widget:
         self.pre_font = tkfont.Font(family="Segoe UI", size=14, weight="bold")
         self.big_prefix = self.canvas.create_text(0, int(WIDGET_H * 0.50), text="", anchor="center",
                                                   fill=c["accent"], font=self.pre_font)
-        # 하루 진행 막대는 제거 — 아래 줄글(다음 일정)과 겹쳐 두 줄 바처럼 보여서
+        # 하루 진행 막대는 _render_line 에서 전용 행으로 그린다 (줄글과 안 겹침)
         self.line_font = tkfont.Font(family="Segoe UI", size=9)
         self._line_items = []
         self._line_cache = None
@@ -640,18 +640,19 @@ class Widget:
         self._neis_day = None
         self._tt_subjects = {}
         self._meal_data = []
-        self._tt_teacher = []
-        self._tt_teacher_day = None
+        self._tt_week = {}           # 이번 주 학급 시간표 {ymd: {교시: 과목}}
+        self._teacher_week = {}      # 이번 주 교사 시간표 {ymd: [(교시, 과목, "3-1")]}
         self._tt_win = None
         self._meal_win = None
         self._neis_busy = False
+        # 렌더 상태 필드는 _layout(→_render) 전에 초기화 — 경고 상태에서 시작 크래시 방지
+        self._last_warn = False
         self._restore_pos()
         self._layout()
 
         self.fullscreen = None
         self.settings = None
         self._circle = None
-        self._last_warn = False
         # 전력 절약용 그림 캐시 (변경된 것만 다시 그림)
         self._last_bg = None
         self._last_state = None
@@ -882,21 +883,36 @@ class Widget:
             except Exception:
                 data = None
             try:
-                self.root.after_idle(lambda: self._neis_apply(ymd, data))
+                week = neis.get_week(n, ymd, force=force)
+            except Exception:
+                week = None          # 실패 = None (기존 데이터 보존)
+            tweek = None
+            if n.get("mine"):
+                try:
+                    tweek = neis.get_teacher_week(n, ymd, force=force)
+                except Exception:
+                    tweek = None
+            try:
+                self.root.after_idle(
+                    lambda: self._neis_apply(ymd, data, week, tweek))
             except Exception:
                 pass
         threading.Thread(target=_work, daemon=True).start()
 
-    def _neis_apply(self, ymd, data):
+    def _neis_apply(self, ymd, data, week=None, tweek=None):
         self._neis_busy = False
-        if not data:
-            return
+        # 빈 데이터라도 "가져오기 완료"로 처리 — 창이 '가져오는 중…'에 멈추지 않도록
         self._neis_day = ymd
-        try:
-            self._tt_subjects = {int(k): v for k, v in (data.get("subjects") or {}).items()}
-        except Exception:
-            self._tt_subjects = {}
-        self._meal_data = data.get("meal") or []
+        if week is not None:
+            self._tt_week = week     # 빈 결과도 반영 (성공한 조회)
+        if tweek is not None:
+            self._teacher_week = tweek
+        if data:
+            try:
+                self._tt_subjects = {int(k): v for k, v in (data.get("subjects") or {}).items()}
+            except Exception:
+                self._tt_subjects = {}
+            self._meal_data = data.get("meal") or []
         self._last_state = None   # 상태문 다시 그리기 (과목 표시)
         self._line_cache = None
         # 열려 있는 시간표/급식 창 즉시 갱신 (두 창 동시에 떠 있을 수 있음)
@@ -906,9 +922,6 @@ class Widget:
                     win.refresh()
             except Exception:
                 pass
-        # 내 수업(교사) 모드 데이터도 백그라운드로
-        if (self.cfg.get("neis") or {}).get("mine"):
-            self._teacher_refresh()
 
     def open_timetable(self):
         self._open_neis_win("tt")
@@ -930,43 +943,12 @@ class Widget:
             return
         win = NeisWindow(self.root, self, mode)
         setattr(self, ref, win)
-        if mode == "tt" and n.get("mine"):
-            self._teacher_refresh()
-        has = self._tt_subjects if mode == "tt" else self._meal_data
-        if not has or self._neis_day != datetime.now().strftime("%Y%m%d"):
+        if self._neis_day != datetime.now().strftime("%Y%m%d"):
             self._neis_refresh(force=True)
 
     def _teacher_refresh(self, force=False):
-        """'내 수업' 교사 시간표 — 학급별 조회 후 (학급,과목) 일치만 모은다."""
-        n = self.cfg.get("neis") or {}
-        mine = n.get("mine") or []
-        if not mine:
-            return
-        if self._tt_teacher and not force:
-            return
-        ymd = datetime.now().strftime("%Y%m%d")
-        if self._tt_teacher_day == ymd and self._tt_teacher and not force:
-            return
-
-        def _work():
-            try:
-                data = neis.fetch_teacher_day(n, ymd, mine)
-            except Exception:
-                data = []
-            try:
-                self.root.after_idle(lambda: self._teacher_apply(ymd, data))
-            except Exception:
-                pass
-        threading.Thread(target=_work, daemon=True).start()
-
-    def _teacher_apply(self, ymd, data):
-        self._tt_teacher_day = ymd
-        self._tt_teacher = data or []
-        try:
-            if self._tt_win is not None and self._tt_win.winfo_exists():
-                self._tt_win.refresh()
-        except Exception:
-            pass
+        """이제 주간 데이터에 포함된다 (_neis_refresh 가 get_teacher_week 사용)."""
+        self._neis_refresh(force=force)
 
     # -- 동그라미로 축소 / 복원 -------------------------------------------
     def _dbl(self, e):
@@ -1159,11 +1141,14 @@ class Widget:
         # 하루 진행 막대 (출근~퇴근) — 값이 안 바뀌면 다시 그리지 않음
         dp = day_progress(blocks, sec_of_day)
         day_label = f"일한 {fmt_hm_dur(dp['worked'])} · 남은 {fmt_hm_dur(dp['left'])}" if dp else ""
+        frac = None
+        if dp and (dp["worked"] + dp["left"]) > 0:
+            frac = dp["worked"] / (dp["worked"] + dp["left"])
         mode = "urgent" if urgent else ("warn" if warn else "normal")
-        cache_key = (tuple(st["spans"]), mode, day_label)
+        cache_key = (tuple(st["spans"]), mode, day_label, round((frac or 0.0) * 100))
         if cache_key != self._line_cache:
             self._line_cache = cache_key
-            self._render_line(st["spans"], mode, day_label)
+            self._render_line(st["spans"], mode, day_label, frac)
 
         if getattr(self, "fullscreen", None) is not None and self.fullscreen.winfo_exists():
             self.fullscreen.update(st)
@@ -1203,12 +1188,22 @@ class Widget:
             self.canvas.itemconfig(self.big_prefix, text="")
             self.canvas.coords(self.big, self.w / 2, y)
 
-    def _render_line(self, spans, mode, day_label=""):
-        """줄글 + 시각 강조색으로 하단 줄 렌더링 (오른쪽 끝에 하루 진행 글씨)."""
+    def _render_line(self, spans, mode, day_label="", frac=None):
+        """하루 진행 막대(전용 행) + 줄글 + 시각 강조색 렌더링."""
         c = self.scheme
         for i in self._line_items:
             self.canvas.delete(i)
         self._line_items = []
+        # 하루 진행 막대 — 진행 시간만큼 채워지는 바 (글자와 겹치지 않는 별도 행)
+        if frac is not None:
+            x0, x1 = 20, self.w - 20
+            y = self.h - 52
+            track = self.canvas.create_rectangle(x0, y - 3, x1, y + 3,
+                                                 fill=c["track"], outline="")
+            fill_w = max(0.0, min(1.0, frac)) * (x1 - x0)
+            bar = self.canvas.create_rectangle(x0, y - 3, x0 + fill_w, y + 3,
+                                               fill=c["accent"], outline="")
+            self._line_items += [track, bar]
         time_col = c["fg_alert"] if mode != "normal" else c["time"]
         text_col = c["muted"] if mode == "normal" else (c["text_warn"] if mode == "warn" else c["text_urgent"])
         widths = [self.line_font.measure(t) for t, _ in spans]
@@ -1254,7 +1249,14 @@ class NeisWindow(tk.Toplevel):
             self.attributes("-topmost", True)
         except Exception:
             pass
-        self.geometry(f"300x400+{max(8, self.winfo_screenwidth() - 360)}+{max(8, self.winfo_screenheight() // 2 - 230)}")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        win_w = 430 if mode == "tt" else 330
+        if mode == "tt":
+            wx, wy = sw - win_w - 40, sh // 2 - 250
+        else:
+            # 시간표 창과 정확히 같은 위치에 뜨지 않도록 살짝 어긋나게
+            wx, wy = sw - win_w - 40 + 64, sh // 2 - 250 + 110
+        self.geometry(f"{win_w}x430+{max(8, wx)}+{max(8, wy)}")
         self.resizable(False, False)
 
         # -- 헤더 (📌 고정 / 드래그 이동 / ✕ 닫기) --
@@ -1265,7 +1267,7 @@ class NeisWindow(tk.Toplevel):
                                 font=("Segoe UI", 11), cursor="hand2", padx=4)
         self.pin_lbl.pack(side="left", fill="y")
         self.pin_lbl.bind("<Button-1>", self._toggle_pin)
-        self.head_lbl = tk.Label(self.header, text="🗓 오늘 시간표" if mode == "tt" else "🍚 오늘 급식",
+        self.head_lbl = tk.Label(self.header, text="🗓 이번 주 시간표" if mode == "tt" else "🍚 오늘 급식",
                                  bg=c["track"], fg=c["fg"],
                                  font=("Segoe UI", 10, "bold"), padx=4)
         self.head_lbl.pack(side="left", fill="y")
@@ -1278,8 +1280,9 @@ class NeisWindow(tk.Toplevel):
             w.bind("<B1-Motion>", self._drag_move)
         self._dx = self._dy = 0
 
-        # 시간표 보기 전환: 내 학급 / 내 수업(교사)
-        self.view = tk.StringVar(value="class")
+        # 시간표 보기 전환: 내 학급 / 내 수업(교사) — 내 수업 등록이 있으면 기본은 교사 뷰
+        self.view = tk.StringVar(
+            value="mine" if (widget.cfg.get("neis") or {}).get("mine") else "class")
         self.seg = tk.Frame(self, bg=c["bg"])
         self.seg.pack(fill="x", padx=10, pady=(4, 0))
         for val, label in (("class", "내 학급"), ("mine", "내 수업")):
@@ -1288,6 +1291,7 @@ class NeisWindow(tk.Toplevel):
                           command=lambda v=val: self._switch_view(v))
             b.pack(side="left", padx=(0, 6))
 
+        self.tt_frame = tk.Frame(self, bg=c["bg"])
         self.body = tk.Label(self, text="가져오는 중…", justify="left", anchor="nw",
                              font=("Segoe UI", 11), bg=c["bg"], fg=c["fg"],
                              padx=12, pady=8)
@@ -1332,40 +1336,104 @@ class NeisWindow(tk.Toplevel):
         w = self.widget
         c = w.scheme
         if self.mode == "tt":
-            if self.view.get() == "mine":
-                n = w.cfg.get("neis") or {}
-                if not n.get("mine"):
-                    self.body.config(text="학교 정보 설정에서 내 수업(예: 3-1 수학)을\n등록하면 교사 시간표로 볼 수 있어요")
-                    return
-                if not w._tt_teacher:
-                    self.body.config(text="가져오는 중…")
-                    w._teacher_refresh()
-                    return
-                lines = [f"{p}교시  {subj}  ({cls})" for p, subj, cls in w._tt_teacher]
-                self.body.config(text=chr(10).join(lines) or "오늘은 내 수업이 없어요")
-                self.hint.config(text=f"{n.get('name', '')} · 내 수업")
-                return
-            if not w._tt_subjects:
-                self.body.config(text="가져오는 중…")
-                return
-            lines = []
-            for p in sorted(w._tt_subjects):
-                lines.append(f"{p}교시   {w._tt_subjects[p]}")
-            self.body.config(text=chr(10).join(lines))
-            n = w.cfg.get("neis") or {}
-            self.hint.config(text=f"{n.get('name', '')} · {n.get('grade', '')}학년 {n.get('cls', '')}반")
+            self._render_week(c)
         else:
-            if not w._meal_data:
+            if not self.body.winfo_ismapped():
+                self.tt_frame.pack_forget()
+                self.body.pack(fill="both", expand=True, before=self.hint)
+            ymd = datetime.now().strftime("%Y%m%d")
+            if w._neis_day != ymd:
                 self.body.config(text="가져오는 중…")
+                w._neis_refresh()
+                return
+            if not w._meal_data:
+                self.body.config(text="오늘은 급식 정보가 없어요")
                 return
             parts = []
             for name, menu in w._meal_data:
                 parts.append(f"■ {name}" + chr(10) + menu)
             self.body.config(text=chr(10) + chr(10).join(parts))
+            n = w.cfg.get("neis") or {}
+            self.hint.config(text=f"{n.get('name', '')} · 오늘 급식")
+
+    def _render_week(self, c):
+        """월~금 5일 시간표 격자 — 오늘 강조, 내 학급/내 수업 전환."""
+        w = self.widget
+        n = w.cfg.get("neis") or {}
+        for ch in self.tt_frame.winfo_children():
+            ch.destroy()
+        if not self.tt_frame.winfo_ismapped():
+            self.body.pack_forget()
+            self.tt_frame.pack(fill="both", expand=True, before=self.hint)
+        mine_mode = self.view.get() == "mine"
+        msg = None
+        if mine_mode and not n.get("mine"):
+            msg = ("학교 정보 설정에서 내 수업(예: 3-1 수학)을" + chr(10) +
+                   "등록하면 교사 시간표로 볼 수 있어요")
+        ymd = datetime.now().strftime("%Y%m%d")
+        if msg is None and w._neis_day != ymd:
+            msg = "가져오는 중…"
+        days = neis._week_range(ymd)
+        week = w._teacher_week if mine_mode else w._tt_week
+        if msg is None and not any(week.get(d) for d in days):
+            msg = ("이번 주 시간표가 아직 없어요" + chr(10) +
+                   "(방학이거나 아직 등록 전일 수 있어요)")
+        if msg is not None:
+            tk.Label(self.tt_frame, text=msg, justify="left", anchor="w",
+                     font=("Segoe UI", 10), bg=c["bg"], fg=c["fg"],
+                     padx=8, pady=8).pack(fill="x")
+            self.body.config(text=msg)   # 미러 (테스트/호환)
+            if w._neis_day != ymd:
+                w._neis_refresh()
+            return
+        maxp = 0
+        for d in days:
+            dd = week.get(d) or {}
+            if mine_mode:
+                maxp = max(maxp, max((p for p, _s, _c in dd), default=0))
+            else:
+                maxp = max(maxp, max(dd.keys(), default=0))
+        grid = tk.Frame(self.tt_frame, bg=c["bg"])
+        grid.pack(fill="both", expand=True, padx=6, pady=(2, 6))
+        for ci, lab in enumerate(["", "월", "화", "수", "목", "금"]):
+            is_today = ci >= 1 and days[ci - 1] == ymd
+            tk.Label(grid, text=lab, font=("Segoe UI", 9, "bold"),
+                     bg=c["accent"] if is_today else c["track"],
+                     fg=c["on_accent"] if is_today else c["muted"],
+                     padx=2, pady=2).grid(row=0, column=ci, sticky="nsew")
+        for p in range(1, max(maxp, 1) + 1):
+            tk.Label(grid, text=f"{p}시", font=("Segoe UI", 8),
+                     bg=c["bg"], fg=c["muted"], width=3).grid(row=p, column=0)
+            for ci, d in enumerate(days, start=1):
+                dd = week.get(d) or {}
+                if mine_mode:
+                    items = [f"{cls} {subj}" for pp, subj, cls in dd if pp == p]
+                    txt = chr(10).join(items) if items else ""
+                else:
+                    txt = dd.get(p, "")
+                tk.Label(grid, text=txt, font=("Segoe UI", 8), wraplength=80,
+                         justify="center", bg=c["bg"], fg=c["fg"],
+                         padx=1, pady=2).grid(row=p, column=ci, sticky="nsew")
+        for ci in range(6):
+            grid.columnconfigure(ci, weight=1)
+        # 텍스트 미러 (테스트/호환 — 격자가 진짜 UI)
+        lines = []
+        for d in days:
+            dd = week.get(d) or {}
+            if mine_mode:
+                for pp, subj, cls in dd:
+                    lines.append(f"{d[-4:]} {pp}교시 {subj} ({cls})")
+            else:
+                for pp in sorted(dd):
+                    lines.append(f"{d[-4:]} {pp}교시 {dd[pp]}")
+        self.body.config(text=chr(10).join(lines))
+        self.hint.config(text=f"{n.get('name', '')} · " +
+                              ("내 수업" if mine_mode else
+                               f"{n.get('grade', '')}학년 {n.get('cls', '')}반"))
 
     def _reload(self):
         self.widget._neis_refresh(force=True)
-        self.body.config(text="가져오는 중…")
+        self.refresh()
 
 
 class Fullscreen(tk.Toplevel):
@@ -1472,7 +1540,7 @@ class SettingsWindow(tk.Toplevel):
         self.title(f"{APP_NAME} 설정")
         self.configure(bg="#f4f5f8")
         # 일반 창처럼 동작 (항상 위 고정 아님 — 사용자 요청)
-        self.geometry("620x820")
+        self.geometry("620x640")   # 설정창 축소 (내용에 맞게 — 사용자 요청)
         self.resizable(False, False)
         try:
             self.iconbitmap(widget.root.wm_iconbitmap())  # 부모 아이콘 상속 시도
@@ -1512,7 +1580,7 @@ class SettingsWindow(tk.Toplevel):
         bar = tk.Frame(self, bg="#f4f5f8")
         # 취소/저장은 아래쪽 — pack 순서상 bar 를 먼저(side=bottom) 선언
         bar.pack(side="bottom", fill="x", padx=10, pady=(0, 12))
-        tk.Button(bar, text="저장", command=self.save, bg=self.widget.scheme["accent"],
+        tk.Button(bar, text="적용", command=self.save, bg=self.widget.scheme["accent"],
                   fg=self.widget.scheme["on_accent"],
                   font=("Segoe UI", 10, "bold"), width=12, bd=0, padx=10, pady=6).pack(side="right")
         tk.Button(bar, text="취소", command=self.destroy,
@@ -2111,7 +2179,7 @@ class SettingsWindow(tk.Toplevel):
         # 학교 정보가 바뀌었으면 오늘 데이터 다시 가져오기
         self.widget._neis_day = None
         self._neis_prewarm()
-        self.destroy()
+        # [적용] = 창을 닫지 않고 유지 (사용자 요청) — [취소]가 닫기
 
     def _neis_prewarm(self):
         """저장 직후 오늘 데이터를 미리 가져온다 (조용히, 실패 무시)."""

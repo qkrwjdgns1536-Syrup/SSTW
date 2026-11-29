@@ -2,7 +2,7 @@
 ; 빌드: build.bat 또는 "ISCC installer.iss"
 
 #define MyAppName "SSTW"
-#define MyAppVersion "2.5.0"
+#define MyAppVersion "2.6.0"
 #define MyAppPublisher "Schedule Timer Widget"
 #define MyAppExeName "SSTW.exe"
 
@@ -42,8 +42,51 @@ Name: "{userstartup}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: st
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} 실행"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait; Check: ShouldAutoRun
 
 [Code]
+function ShouldAutoRun: Boolean;
+begin
+  // 무음 모드(= 업데이트)에서는 마법사가 없으므로 여기서 앱을 다시 띄운다
+  Result := WizardSilent;
+end;
+
+// 커맨드라인에 무음 플래그가 있는지 (이 Inno 버전 호환 — GetCmdTail 사용)
+function IsSilentCmd: Boolean;
+var
+  t: String;
+begin
+  t := UpperCase(GetCmdTail);
+  Result := (Pos('/VERYSILENT', t) > 0) or (Pos('/SILENT', t) > 0)
+            or (Pos('/NOCANCEL', t) > 0);
+end;
+
+// 이미 설치돼 있으면(= 업데이트) 마법사 없이 완전 무음 교체 후 앱 재시작
+// — 쌤보드 방식: 업데이트에 설치 창이 절대 뜨지 않는다
+function InitializeSetup(): Boolean;
+var
+  appPath, srcexe: String;
+  rc: Integer;
+  alreadySilent: Boolean;
+begin
+  Result := True;
+  alreadySilent := IsSilentCmd;
+  appPath := ExpandConstant('{localappdata}\Programs\ScheduleTimerWidget\{#MyAppExeName}');
+  if not FileExists(appPath) then
+    appPath := ExpandConstant('{autopf}\SSTW\{#MyAppExeName}');
+  if FileExists(appPath) and not alreadySilent then
+  begin
+    // 업데이트: 자기 자신을 완전 무음(/VERYSILENT)으로 재실행하고
+    // 이 마법사는 아무것도 보여주지 않고 즉시 종료한다.
+    // (자식은 alreadySilent 가드로 진짜 설치를 수행 — 재귀 없음)
+    // /TASKS="" → 기존 바로가기·시작프로그램 설정을 그대로 보존
+    srcexe := ExpandConstant('{srcexe}');
+    Exec(srcexe, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=""',
+         '', SW_HIDE, ewNoWait, rc);
+    Result := False;
+  end;
+end;
+
 // 설치 전 실행 중인 앱을 조용히 종료 — "파일 교체 실패" 오류 방지
 // (앱이 안 떠 있으면 taskkill 이 실패해도 무시하고 진행)
 function PrepareToInstall(var NeedsRestart: Boolean): String;

@@ -160,7 +160,7 @@ class StickyNote(tk.Toplevel):
         self._btns = []               # 상단바 오른쪽 버튼들 (색 변경 시 다시 칠함)
         # 메모 색 — store 의 선택 키 "color" (없으면 기본 노랑, 하위 호환)
         self.bg, self.border = _palette_of(note.get("color"))
-        entry_bg = _mix(self.bg, "#ffffff", 0.5)   # 제목칸용 파생 배경색
+        entry_bg = self.bg   # 흰 상자 방지 — 메모 배경(고유 색)과 동일
 
         self.overrideredirect(True)
         # ※ 투명 처리(transparentcolor)를 쓰지 않는다 — 한글 IME 입력이
