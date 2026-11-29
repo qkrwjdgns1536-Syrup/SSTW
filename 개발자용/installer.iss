@@ -1,21 +1,21 @@
-; 시간표 타이머 위젯 - Inno Setup 설치 프로그램 스크립트
+; SSTW (School Schedule Timer Widget) - Inno Setup 설치 프로그램 스크립트
 ; 빌드: build.bat 또는 "ISCC installer.iss"
 
-#define MyAppName "시간표 타이머 위젯"
-#define MyAppVersion "2.4.0"
+#define MyAppName "SSTW"
+#define MyAppVersion "2.5.0"
 #define MyAppPublisher "Schedule Timer Widget"
-#define MyAppExeName "ScheduleTimerWidget.exe"
+#define MyAppExeName "SSTW.exe"
 
 [Setup]
 AppId={{8F3A2C51-9D64-4E7B-B2A7-6C1D5E9F0A42}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
-DefaultDirName={autopf}\ScheduleTimerWidget
+DefaultDirName={autopf}\SSTW
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=..
-OutputBaseFilename=시간표타이머-위젯-설치
+OutputBaseFilename=SSTW-설치
 SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
@@ -50,8 +50,15 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
+  Exec('taskkill', '/F /IM SSTW.exe', '', SW_HIDE,
+       ewWaitUntilTerminated, ResultCode);
   Exec('taskkill', '/F /IM ScheduleTimerWidget.exe', '', SW_HIDE,
        ewWaitUntilTerminated, ResultCode);
   Sleep(500);   // 파일 핸들 해제 대기
+  // 구 이름 단축아이콘 정리 (이름이 SSTW 로 바뀜)
+  DeleteFile(ExpandConstant('{userdesktop}\시간표 타이머 위젯.lnk'));
+  DeleteFile(ExpandConstant('{userstartup}\시간표 타이머 위젯.lnk'));
+  DeleteFile(ExpandConstant('{userdesktop}\ScheduleTimerWidget.lnk'));
+  DeleteFile(ExpandConstant('{userstartup}\ScheduleTimerWidget.lnk'));
   Result := '';  // 항상 설치 계속 (오류 무시)
 end;

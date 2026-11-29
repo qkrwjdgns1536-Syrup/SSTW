@@ -13,7 +13,7 @@ import urllib.parse
 from updater import _urlopen
 
 BASE = "https://open.neis.go.kr/hub"
-DATA_DIR = os.path.join(os.environ.get("APPDATA") or ".", "ScheduleTimerWidget")
+DATA_DIR = os.path.join(os.environ.get("APPDATA") or ".", "SSTW")
 CACHE_PATH = os.path.join(DATA_DIR, "neis_cache.json")
 
 # 학교 종류 → 시간표 API 경로
@@ -22,14 +22,36 @@ _KIND_MAP = [("초등", "elsTimetable"), ("중학", "misTimetable"),
              ("대안", "alsTimetable")]
 
 
-def _get(path, params, key=None):
+def _get(path, params, key=None, pIndex=1, pSize=100):
     """NEIS JSON GET — 실패 시 예외, 결과 dict."""
     q = urllib.parse.urlencode({k: v for k, v in params.items() if v})
-    url = f"{BASE}/{path}?{q}&Type=json&pSize=300"
+    url = f"{BASE}/{path}?{q}&Type=json&pIndex={pIndex}&pSize={pSize}"
     if key:
         url += "&KEY=" + urllib.parse.quote(key)
     raw = _urlopen(url)
     return json.loads(raw.decode("utf-8", "replace"))
+
+
+def _rows_of(r, path):
+    if path not in r:
+        return []
+    body = r[path]
+    if len(body) > 1 and isinstance(body[1], dict):
+        return body[1].get("row", []) or []
+    return []
+
+
+def _get_paged(path, params, key=None, max_pages=40):
+    """NEIS 는 페이지당 최대 수십 건으로 잘리므로 pIndex 를 돌며 전부 모은다."""
+    out = []
+    for i in range(1, max_pages + 1):
+        rows = _rows_of(_get(path, params, key, pIndex=i), path)
+        if not rows:
+            break
+        out.extend(rows)
+        if len(rows) < 10:          # 마지막 페이지
+            break
+    return out
 
 
 def _region(x):
@@ -86,14 +108,89 @@ def fetch_timetable(org, code, kind, ymd, grade, cls, key=None):
     return out
 
 
+def test_connection(n):
+    """학교 설정이 실제로 동작하는지 확인 — (성공여부, 안내문).
+    오늘이 주말/방학이면 가까운 평일을 찾아 확인한다."""
+    import datetime
+    if not (n.get("org") and n.get("code")):
+        return False, "학교를 먼저 검색해서 선택해 주세요"
+    d = datetime.date.today()
+    for _ in range(10):           # 주말/공휴일은 건너뛰고 평일로
+        if d.weekday() < 5:
+            ymd = d.strftime("%Y%m%d")
+            try:
+                tt = fetch_timetable(n.get("org", ""), n.get("code", ""), n.get("kind", ""),
+                                     ymd, n.get("grade", ""), n.get("cls", ""), n.get("key") or None)
+                meal = fetch_meal(n.get("org", ""), n.get("code", ""), ymd, n.get("key") or None)
+            except Exception as ex:
+                return False, f"연결 실패: {ex}"
+            if tt or meal:
+                return True, (f"연결 정상! ({d.strftime('%m-%d')}) "
+                              f"시간표 {len(tt)}개 · 급식 {'있음' if meal else '없음'}")
+        d += datetime.timedelta(days=1)
+    return True, "연결은 되지만 최근 평일에 데이터가 없어요 (방학?)"
+
+
+def fetch_teacher_day(n, ymd, mine):
+    """'내 수업' 교사 시간표 — mine=[(학년,반,과목), ...]
+
+    NEIS 시간표 API 는 교사 이름을 제공하지 않으므로, 사용자가 가르치는
+    (학급, 과목) 조합을 등록해 두면 학교 시간표에서 그 조합의 수업만 골라
+    교시 순으로 정렬해 준다. → [(교시, 과목, "3-1"), ...]
+    """
+    if not mine:
+        return []
+    targets = sorted({(str(g), str(c)) for g, c, _s in mine})
+    want = {(str(g), str(c), s.strip()) for g, c, s in mine}
+    out = []
+    for grade, cls in targets:
+        try:
+            rows = _get_paged(_tt_path(n.get("kind", "")),
+                              {"ATPT_OFCDC_SC_CODE": n.get("org", ""),
+                               "SD_SCHUL_CODE": n.get("code", ""),
+                               "ALL_TI_YMD": ymd, "GRADE": grade, "CLASS_NM": cls},
+                              n.get("key") or None)
+        except Exception:
+            continue
+        for x in rows:
+            subj = (x.get("ITRT_CNTNT") or "").strip()
+            if not subj:
+                continue
+            if (grade, cls, subj) in want:
+                try:
+                    p = int(x.get("PERIO", "0"))
+                except (TypeError, ValueError):
+                    continue
+                if p:
+                    out.append((p, subj, f"{grade}-{cls}"))
+    out.sort()
+    return out
+
+
+def holidays_month(n, yyyymm):
+    """한 달 학교일정 → {ymd: 일정명} (달력의 공휴일/휴업일 표시용)."""
+    if not (n.get("org") and n.get("code")):
+        return {}
+    params = {"ATPT_OFCDC_SC_CODE": n.get("org", ""), "SD_SCHUL_CODE": n.get("code", ""),
+              "AA_FROM_YMD": yyyymm + "01", "AA_TO_YMD": yyyymm + "31"}
+    out = {}
+    try:
+        for x in _get_paged("SchoolSchedule", params, n.get("key") or None):
+            nm = (x.get("EVENT_NM") or "").strip()
+            if nm:
+                out[x.get("AA_YMD", "")] = nm
+    except Exception:
+        return {}
+    return out
+
+
 def fetch_meal(org, code, ymd, key=None):
     """하루 급식 → [(끼니명, 메뉴str), ...] (알레르기 번호 제거)."""
     if not (org and code):
         return []
-    r = _get("mealServiceDietInfo", {"ATPT_OFCDC_SC_CODE": org,
-                                     "SD_SCHUL_CODE": code, "MLSV_YMD": ymd}, key)
-    rows = r.get("mealServiceDietInfo", [{}])
-    rows = rows[1].get("row", []) if len(rows) > 1 else []
+    rows = _rows_of(_get("mealServiceDietInfo", {"ATPT_OFCDC_SC_CODE": org,
+                                                 "SD_SCHUL_CODE": code, "MLSV_YMD": ymd}, key),
+                    "mealServiceDietInfo")
     out = []
     for x in rows:
         menu = (x.get("DDISH_NM") or "").replace("<br/>", "\n").replace("<br/>", "\n")

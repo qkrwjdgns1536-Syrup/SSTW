@@ -1,6 +1,6 @@
 @echo off
 rem ============================================================
-rem  시간표 타이머 위젯 - 전체 빌드 (exe + 설치 프로그램)
+rem  SSTW (School Schedule Timer Widget) - 전체 빌드
 rem  필요: Python 3.10+, pip, Inno Setup 6 (ISCC)
 rem ============================================================
 setlocal
@@ -21,7 +21,7 @@ python -m PyInstaller --noconfirm --onefile --windowed ^
     --hidden-import memo --hidden-import collapse --hidden-import resize --hidden-import updater --hidden-import ime_fix --hidden-import dday ^
     --exclude-module ssl --exclude-module _ssl --exclude-module hashlib --exclude-module _hashlib ^
     --exclude-module unittest --exclude-module pydoc --exclude-module doctest ^
-    --name ScheduleTimerWidget ^
+    --name SSTW ^
     --distpath dist --workpath build --specpath build ^
     app\schedule_timer.py
 if errorlevel 1 goto :fail
@@ -38,7 +38,7 @@ if not exist "%ISCC%" (
 if errorlevel 1 goto :fail
 
 echo.
-echo 완료: 상위 폴더(저장소 루트)\시간표타이머-위젯-설치.exe
+echo 완료: 상위 폴더(저장소 루트)\SSTW-설치.exe
 exit /b 0
 
 :fail

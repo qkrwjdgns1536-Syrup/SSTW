@@ -14,8 +14,8 @@ import sys
 import ctypes
 from ctypes import wintypes
 
-REPO = "qkrwjdgns1536-Syrup/ScheduleTimer"
-ASSET_NAME = "ScheduleTimerWidget.exe"
+REPO = "qkrwjdgns1536-Syrup/SSTW"
+ASSET_NAME = "SSTW.exe"
 API_LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 CREATE_NO_WINDOW = 0x08000000
 

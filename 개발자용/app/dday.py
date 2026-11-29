@@ -17,7 +17,7 @@ from datetime import date, datetime
 from tkinter import messagebox
 
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
-                        "ScheduleTimerWidget")
+                        "SSTW")
 DATA_PATH = os.path.join(DATA_DIR, "ddays.json")
 
 WIN_BG = "#fdf3a0"          # 메모(포스트잇) 패밀리 색 — 위젯 느낌
@@ -218,9 +218,108 @@ def _placeholder(entry, text, color):
     _show()
 
 
+def _hide_placeholder(entry):
+    if getattr(entry, "_ph", False):
+        entry._ph = False
+        entry.delete(0, tk.END)
+        entry.config(fg=TEXT)
+
+
 def _get_text(entry):
     """placeholder 상태면 빈 문자열."""
     return "" if getattr(entry, "_ph", False) else entry.get()
+
+
+
+class CalendarFrame(tk.Frame):
+    """한 달 달력 — 날짜 클릭 선택, 공휴일/휴업일 빨강 표시.
+
+    공휴일은 학교 정보가 설정돼 있으면 NEIS 학교일정에서 읽어온다
+    (월 단위 1회 조회, 이전 달 캐시 재사용 — 전력 절약).
+    """
+
+    def __init__(self, master, on_pick, bg, fg, accent, mute, font=("Segoe UI", 9)):
+        super().__init__(master, bg=bg)
+        self.on_pick = on_pick
+        self.bg, self.fg, self.accent, self.mute = bg, fg, accent, mute
+        self.font = font
+        today = date.today()
+        self.year, self.month = today.year, today.month
+        self.holidays = {}
+        self._cells = []
+        top = tk.Frame(self, bg=bg)
+        top.pack(fill="x", pady=(2, 0))
+        for txt, delta in (("◀", -1), ("▶", 1)):
+            b = tk.Label(top, text=txt, bg=bg, fg=fg, font=("Segoe UI", 10, "bold"),
+                         cursor="hand2", padx=6)
+            b.pack(side="left" if delta < 0 else "right")
+            b.bind("<Button-1>", lambda e, d=delta: self._shift(d))
+        self.title_lbl = tk.Label(top, text="", bg=bg, fg=fg,
+                                  font=("Segoe UI", 10, "bold"))
+        self.title_lbl.pack(side="top")
+        grid = tk.Frame(self, bg=bg)
+        grid.pack(padx=2, pady=2)
+        self.grid = grid
+        self._rebuild()
+
+    def _shift(self, delta):
+        m = self.month + delta
+        y = self.year
+        if m < 1:
+            y, m = y - 1, 12
+        elif m > 12:
+            y, m = y + 1, 1
+        self.year, self.month = y, m
+        self._rebuild()
+
+    def _load_holidays(self):
+        try:
+            import neis
+            yyyymm = f"{self.year:04d}{self.month:02d}"
+            n = {}
+            try:
+                cfg = self.master.winfo_toplevel()
+            except Exception:
+                cfg = None
+            # 학교 정보는 DdayWindow.parent(widget)의 cfg 에 있다
+            widget = getattr(self, "_widget_ref", None)
+            if widget is not None:
+                n = widget.cfg.get("neis") or {}
+            if n.get("org") and n.get("code"):
+                self.holidays = neis.holidays_month(n, yyyymm)
+            else:
+                self.holidays = {}
+        except Exception:
+            self.holidays = {}
+
+    def _rebuild(self):
+        for c in self.grid.winfo_children():
+            c.destroy()
+        self.title_lbl.config(text=f"{self.year}년 {self.month}월")
+        self._load_holidays()
+        for d, lbl in enumerate(("일", "월", "화", "수", "목", "금", "토")):
+            tk.Label(self.grid, text=lbl, bg=self.bg, fg=self.mute,
+                     font=("Segoe UI", 8, "bold"), width=4).grid(row=0, column=d)
+        import calendar as _cal
+        cal = _cal.Calendar(firstweekday=6)     # 일요일 시작
+        for r, week in enumerate(cal.monthdayscalendar(self.year, self.month), start=1):
+            for ccol, day in enumerate(week):
+                if not day:
+                    tk.Label(self.grid, text="", bg=self.bg, width=4).grid(row=r, column=ccol)
+                    continue
+                ymd = f"{self.year:04d}{self.month:02d}{day:02d}"
+                dow = ccol                          # 0=일
+                ev = self.holidays.get(ymd, "")
+                hol = (dow == 0 or "휴업" in ev or "공휴" in ev or "명절" in ev
+                       or "설날" in ev or "추석" in ev or "성탄" in ev)
+                col = ("#d93025" if hol else self.fg)
+                txt = str(day) + ("·" if ev else "")
+                cell = tk.Label(self.grid, text=txt, bg=self.bg, fg=col,
+                                font=self.font, width=4, cursor="hand2")
+                cell.grid(row=r, column=ccol)
+                cell.bind("<Button-1>", lambda e, y=self.year, m=self.month, dd=day:
+                          self.on_pick(f"{y:04d}-{m:02d}-{dd:02d}"))
+                self._cells.append(cell)
 
 
 
@@ -233,8 +332,9 @@ class DdayWindow(tk.Toplevel):
     - 닫기 = 저장 후 진짜 닫기 (숨김 아님)
     """
 
-    def __init__(self, master=None, store=None, confirm=None):
+    def __init__(self, master=None, store=None, confirm=None, widget_ref=None):
         super().__init__(master)
+        self.widget_ref = widget_ref
         self.store = store if store is not None else DDayStore()
         # 삭제 확인 콜백 — 기본은 yes/no 확인창 (테스트에서 주입 가능)
         self._confirm = confirm if confirm is not None else messagebox.askyesno
@@ -286,6 +386,10 @@ class DdayWindow(tk.Toplevel):
         self.ent_date.pack(side="left", padx=(0, 4), ipady=4)
         _placeholder(self.ent_date, "2027-01-07", MUTE)
         self.ent_date.bind("<KeyRelease>", self._auto_hyphen)
+        self.cal_btn = tk.Button(top, text="📅", font=FONT, bd=0, relief="flat",
+                                 bg=ACCENT, fg="white", padx=8,
+                                 command=self.toggle_calendar)
+        self.cal_btn.pack(side="left", padx=(0, 4))
         btn_add = tk.Button(top, text="추가", font=FONT, command=self.add_from_input,
                             relief="flat", bg=ACCENT, fg="white",
                             activebackground="#1557b0", activeforeground="white",
@@ -303,6 +407,33 @@ class DdayWindow(tk.Toplevel):
         self.status = tk.Label(self, text="", bg=WIN_BG, fg=TODAY,
                                font=("Segoe UI", 9), anchor="w", padx=10)
         self.status.pack(fill="x")
+
+        # -- 달력 (토글) --------------------------------------------------
+        self.cal = None
+
+    def toggle_calendar(self):
+        """달력을 열어 날짜를 클릭으로 선택한다."""
+        if self.cal is not None and self.cal.winfo_exists():
+            self.cal.destroy()
+            self.cal = None
+            self.geometry(f"{self.winfo_width()}x460")
+            return
+        c = CalendarFrame(self, on_pick=self._pick_date,
+                          bg=WIN_BG, fg=TEXT, accent=ACCENT, mute=MUTE)
+        c._widget_ref = getattr(self, "widget_ref", None)
+        c.pack(fill="x", before=self.status)
+        self.cal = c
+        self.geometry("")   # 내용에 맞게 자동 높이
+
+    def _pick_date(self, ymd):
+        self._hide_placeholder(self.ent_date)
+        self.ent_date.delete(0, tk.END)
+        self.ent_date.insert(0, ymd)
+        if self.cal is not None:
+            self.cal.destroy()
+            self.cal = None
+            self.geometry(f"{self.winfo_width()}x460")
+        self.ent_date.focus_set()
 
         # -- 목록 (스크롤) ------------------------------------------------
         body = tk.Frame(self, bg=LIST_BG)
