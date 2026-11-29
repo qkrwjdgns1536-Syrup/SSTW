@@ -140,22 +140,26 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.9.4"
+APP_VERSION = "2.9.5"
 
 
-def tw_detect_changes(tweek):
+def tw_detect_changes(tweek, who="", extra=None):
     """교사 시간표 변경 감지 (쌤보드: 컴시간 알리미 연동 + 변경 강조).
-    이전 스냅샷과 비교해 바뀐 칸 {(ymd, 교시)} 반환 — 내부에 스냅샷 저장."""
+    이전 스냅샷과 비교해 바뀐 칸 {(ymd, 교시)} 반환 — 내부에 스냅샷 저장.
+    주의: '이름 바꿈·주 교체' 는 변경이 아니다 — 대상(ident)이 다르면 비교 리셋.
+    extra = 그리드 내장 변경 데이터(실제 변경) — 있으면 그것을 우선."""
     path = os.path.join(CONFIG_DIR, "teacher_snap.json")
     new = {d: sorted((int(p), str(s), str(c)) for p, s, c in (tweek.get(d) or []))
            for d in (tweek or {})}
-    old, prev_changed = {}, set()
+    ident = "%s|%s" % (who, min(new) if new else "")
+    old, prev_changed, prev_ident = {}, set(), None
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
         old = {d: sorted((int(p), str(s), str(c)) for p, s, c in v)
                for d, v in (data.get("snap") or {}).items()}   # 정규화(튜플)
         prev_changed = {(d, p) for d, p in data.get("changed") or []}
+        prev_ident = data.get("ident")
     except Exception:
         pass
     delta = set()
@@ -164,16 +168,19 @@ def tw_detect_changes(tweek):
         b = {(p, s, c) for p, s, c in (new.get(d) or [])}
         for p, _s, _c in (a ^ b):
             delta.add((d, p))
-    if not old:                 # 첫 스냅샷 — 비교 대상 없음 (전체 강조 방지)
-        changed = set()
+    if not old or prev_ident != ident:
+        # 첫 스냅샷/대상 교체/새 주 — 스냅샷 비교 무효 (사용자: 이름 바꿈 ≠ 변경)
+        changed = set(extra or ())
+    elif extra:
+        changed = set(extra)   # 그리드 내장 실제 변경 우선
     elif new != old:
-        changed = delta         # 새로 바뀐 칸만 강조
+        changed = delta        # 같은 교사·같은 주에서 바뀐 칸만 강조
     else:
-        changed = prev_changed  # 유지
+        changed = prev_changed
     try:
         os.makedirs(CONFIG_DIR, exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
-            json.dump({"snap": new,
+            json.dump({"ident": ident, "snap": new,
                        "changed": sorted(list(x) for x in changed)},
                       f, ensure_ascii=False)
     except Exception:
@@ -956,9 +963,11 @@ class Widget:
             self._tt_week = week     # 빈 결과도 반영 (성공한 조회)
         if tweek is not None:
             self._teacher_week = tweek
-            # 변경 칸 강조 — 그리드 내장 변경 데이터 우선, 없으면 스냅샷 비교 (쌤보드식)
-            snap = tw_detect_changes(tweek)
-            self._tt_changed = set(tchg) if tchg else snap
+            # 변경 칸 강조 — 교사·주 단위 스냅샷 비교 (대상 바뀌면 리셋) +
+            # 그리드 내장 실제 변경 우선 (쌤보드식)
+            ne = self.cfg.get("neis") or {}
+            self._tt_changed = tw_detect_changes(
+                tweek, ne.get("teacher") or "", tchg)
         if data:
             try:
                 self._tt_subjects = {int(k): v for k, v in (data.get("subjects") or {}).items()}
@@ -2098,8 +2107,11 @@ class SettingsWindow(tk.Toplevel):
         self._teacher_var = tk.StringVar(value=(n0.get("teacher") or ""))
         self._teacher_saved = (n0.get("teacher") or "").strip()
         self._teacher_var.trace_add("write", self._on_teacher_changed)
-        tk.Entry(mrow3, textvariable=self._teacher_var, width=12,
-                 font=("Segoe UI", 10)).pack(side="left", padx=6)
+        self._teacher_entry = tk.Entry(mrow3, textvariable=self._teacher_var, width=12,
+                 font=("Segoe UI", 10))
+        self._teacher_entry.pack(side="left", padx=6)
+        # Enter = 시간표 자동 찾기 (사용자 요청)
+        self._teacher_entry.bind("<Return>", self._on_teacher_enter)
         self._btn(mrow3, "🔍 시간표 자동 찾기", self._comci_find).pack(side="left")
         self.comci_status = tk.Label(mrow3, text="", font=("Segoe UI", 9))
         self.comci_status.pack(side="left", padx=(8, 0))
@@ -2113,8 +2125,11 @@ class SettingsWindow(tk.Toplevel):
         krow.pack(anchor="w", padx=14, pady=(18, 0))
         tk.Label(krow, text="NEIS 인증키", font=("Segoe UI", 10, "bold")).pack(side="left")
         self.neiskey_var = tk.StringVar(value=n0.get("key", ""))
-        tk.Entry(krow, textvariable=self.neiskey_var, width=26, show="*",
-                 font=("Segoe UI", 10)).pack(side="left", padx=6)
+        self._key_entry = tk.Entry(krow, textvariable=self.neiskey_var, width=26, show="*",
+                 font=("Segoe UI", 10))
+        self._key_entry.pack(side="left", padx=6)
+        # Enter = 인증 확인 (사용자 요청)
+        self._key_entry.bind("<Return>", self._on_key_enter)
         self._btn(krow, "✓ 인증 확인", self._check_key).pack(side="left")
         self.key_status = tk.Label(krow, text="", font=("Segoe UI", 9))
         self.key_status.pack(side="left", padx=(8, 0))
@@ -2146,6 +2161,14 @@ class SettingsWindow(tk.Toplevel):
         except Exception:
             pass
         self._mine_refresh_chips()
+
+    def _on_teacher_enter(self, _e=None):
+        """교사 이름 입력창 Enter = 시간표 자동 찾기 (사용자 요청)."""
+        self._comci_find()
+
+    def _on_key_enter(self, _e=None):
+        """NEIS 인증키 입력창 Enter = 인증 확인 (사용자 요청)."""
+        self._check_key()
 
     def _comci_find(self):
         """교사 이름으로 시간표 자동 구성 — 컴시간의 교시별 담당 교사 데이터 사용.
@@ -2183,7 +2206,7 @@ class SettingsWindow(tk.Toplevel):
                         break
                 if not picked:
                     _ui(lambda: self.comci_status.config(
-                        text=f"✗ '{name}' 선생님을 찾지 못했어요 — 컴시간 등록 이름과 같은지 확인",
+                        text=f"✗ '{name}' 선생님을 찾지 못했어요 — 이름 확인 (일부 학교는 이름이 가려져 있어요 — 성+이름 첫 글자만 입력해도 찾아드려요)",
                         fg="#b03a3a"))
                     return
 

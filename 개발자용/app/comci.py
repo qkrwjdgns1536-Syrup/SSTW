@@ -396,15 +396,32 @@ def _cell(v):
     return v % 1000, (v // 1000) % 100
 
 
+def _match_names(names, name):
+    """교사 이름 매칭 — 마스킹('조인*') 대응 (일부 학교는 이름이 가려져 있음).
+    정확 일치 → 마스킹 접두 일치 → 포함 일치 순."""
+    key = (name or "").replace("*", "").strip()
+    if not key:
+        return []
+    out = [n for n in names if n and n.replace("*", "").strip() == key]
+    if out:
+        return out
+    # 마스킹: '조인*' + 입력 '조인호' → 접두 일치로 찾음
+    out = [n for n in names
+           if n and "*" in n and n.split("*")[0].strip()
+           and key.startswith(n.split("*")[0].strip())]
+    if out:
+        return out
+    if len(key) >= 2:
+        out = [n for n in names if n and key in n.replace("*", "").strip()]
+    return out
+
+
 def teacher_week(data, name):
     """교사 이름으로 주간 시간표 자동 구성.
     반환: (매칭된 이름들, week {ymd: [(교시,과목,"학년-반")]}, mine {(학년,반,과목)})
     실패 시 예외 대신 빈 결과."""
     names = data.get("AUD886") or []
-    key = name.replace("*", "").strip()
-    matches = [n for n in names if n and key and n.replace("*", "").strip() == key]
-    if not matches:
-        matches = [n for n in names if n and key and key in n.replace("*", "")]
+    matches = _match_names(names, name)
     if not matches:
         return [], {}, set()
     target_idxs = {i for i, n in enumerate(names) if n in matches}
@@ -439,10 +456,7 @@ def changed_week(data, name):
     """교사의 변경 교시 {(ymd, 교시)} — '>' 표시 + 구/신 그리드 차이.
     (쌤보드: 컴시간알리미 시간표 변경 연동 + 변경 강조)"""
     names = data.get("AUD886") or []
-    key = name.replace("*", "").strip()
-    matches = [n for n in names if n and key and n.replace("*", "").strip() == key]
-    if not matches:
-        matches = [n for n in names if n and key and key in n.replace("*", "")]
+    matches = _match_names(names, name)
     if not matches:
         return set()
     tidx = {i for i, n in enumerate(names) if n in matches}
