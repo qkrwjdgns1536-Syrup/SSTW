@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.9.10"
+APP_VERSION = "2.10.0"
 
 
 def _as_int(v, d=0):
@@ -912,13 +912,21 @@ class Widget:
 
     # -- NEIS 시간표 / 급식 -------------------------------------------------
     def _subject_of(self, block):
-        """시간표 블록(예: 3교시)의 오늘 과목 — 없으면 빈 문자열."""
+        """시간표 블록(예: 3교시)의 오늘 과목 — 수업 준비 알림은 내 수업(교사) 기준 (사용자 요청)."""
         if not block:
             return ""
         m = re.match(r"(\d+)\s*교시", block.get("name", ""))
         if not m:
             return ""
-        return self._tt_subjects.get(int(m.group(1)), "")
+        p = int(m.group(1))
+        try:
+            ymd = datetime.today().strftime("%Y%m%d")
+            v = (self._teacher_week or {}).get((ymd, p))
+            if v:
+                return str(v[0]) if isinstance(v, (tuple, list)) else str(v)
+        except Exception:
+            pass
+        return self._tt_subjects.get(p, "")
 
     def _neis_refresh(self, force=False):
         """오늘 시간표+급식 백그라운드 가져오기 (학교 설정이 있을 때만)."""
@@ -2137,51 +2145,46 @@ class SettingsWindow(tk.Toplevel):
         srow.pack(anchor="w", padx=14)
         tk.Label(srow, text="학교명", font=("Segoe UI", 10)).pack(side="left")
         self.school_var = tk.StringVar(value=n0.get("name", ""))
-        self._school_entry = tk.Entry(srow, textvariable=self.school_var, width=20,
+        self._school_entry = tk.Entry(srow, textvariable=self.school_var, width=18,
                                       font=("Segoe UI", 10))
         self._school_entry.pack(side="left", padx=6)
         # Enter = 검색 (사용자 요청)
         self._school_entry.bind("<Return>", lambda e: self._search_school())
         self._btn(srow, "검색", self._search_school).pack(side="left")
-        self.school_combo = ttk.Combobox(f, state="disabled", width=42, font=("Segoe UI", 9))
-        self.school_combo.pack(anchor="w", padx=14, pady=(4, 2))
-        self._school_hits = []
-        # 학교를 고르면 조회용 데이터만 미리 받아둔다 (이름은 실시간 조회 — 명단 저장 X)
-        self.school_combo.bind("<<ComboboxSelected>>", self._on_school_picked)
-        # 학교코드 직접 입력 — 검색이 안 될 때의 비상 수단 (사용자 요청)
-        ccr = tk.Frame(f)
-        ccr.pack(anchor="w", padx=14, pady=(2, 0))
-        tk.Label(ccr, text="학교코드", font=("Segoe UI", 10)).pack(side="left")
+        # 학교코드 — 학교명 바로 옆 (사용자 디자인 요청), 검색하면 자동으로 새로 채워짐
+        tk.Label(srow, text="학교코드", font=("Segoe UI", 10)).pack(side="left", padx=(14, 0))
         self.school_code_var = tk.StringVar(value=str(n0.get("comci_school") or ""))
-        self._school_code_entry = tk.Entry(ccr, textvariable=self.school_code_var, width=8,
+        self._school_code_entry = tk.Entry(srow, textvariable=self.school_code_var, width=8,
                                            font=("Segoe UI", 10))
         self._school_code_entry.pack(side="left", padx=6)
         self._school_code_entry.bind("<Return>", lambda e: self._on_school_picked())
-        tk.Label(ccr, text="선택 — 검색이 안 되면 컴시간 학교코드를 직접 입력 (예: 38707)",
-                 font=("Segoe UI", 9), fg="#5a5f6e").pack(side="left", padx=4)
-        crow = tk.Frame(f)
-        crow.pack(anchor="w", padx=14, pady=(2, 0))
-        tk.Label(crow, text="학년", font=("Segoe UI", 10)).pack(side="left")
-        self.grade_var = tk.StringVar(value=str(n0.get("grade", "")))
-        tk.Entry(crow, textvariable=self.grade_var, width=4, font=("Segoe UI", 10)).pack(side="left", padx=(4, 12))
-        tk.Label(crow, text="반", font=("Segoe UI", 10)).pack(side="left")
-        self.cls_var = tk.StringVar(value=str(n0.get("cls", "")))
-        tk.Entry(crow, textvariable=self.cls_var, width=4, font=("Segoe UI", 10)).pack(side="left", padx=(4, 12))
-        tk.Label(crow, text="수업 준비 알림", font=("Segoe UI", 10)).pack(side="left")
-        self.prep_var = tk.StringVar(value=str(self.widget.cfg.get("prep_minutes", 3)))
-        tk.Spinbox(crow, from_=0, to=15, textvariable=self.prep_var, width=3,
-                   font=("Segoe UI", 10)).pack(side="left", padx=4)
-        tk.Label(crow, text="분 전에 과목을 보여줘요", font=("Segoe UI", 9),
-                 fg="#5a5f6e").pack(side="left")
-
-        # -- 내 수업 (교사용) — 교사 이름만 넣으면 자동 구성 --------------------
+        self.school_combo = ttk.Combobox(f, state="disabled", width=42, font=("Segoe UI", 9))
+        self.school_combo.pack(anchor="w", padx=14, pady=(6, 2))
+        self._school_hits = []
+        # 학교를 고르면 조회용 데이터를 받아둔다 (이름은 실시간 조회)
+        self.school_combo.bind("<<ComboboxSelected>>", self._on_school_picked)
+        tk.Label(f, text="학교를 검색하면 학교코드가 자동으로 채워져요 (안 채워지면 직접 입력 — 예: 38707)",
+                 font=("Segoe UI", 8), fg="#5a5f6e").pack(anchor="w", padx=14)
+        # -- 내 수업 (교사용) — 이름을 고르거나 적으면 자동 구성 -------------
         tk.Label(f, text="내 수업 (교사용)", font=("Segoe UI", 11, "bold"),
-                 ).pack(anchor="w", padx=14, pady=(16, 2))
-        tk.Label(f, text="학교를 검색하고 이름을 적으면 컴시간에서 실시간으로 찾아 시간표를 채워요 — 다른 선생님 이름·명단은 저장하지 않아요",
+                 ).pack(anchor="w", padx=14, pady=(14, 2))
+        tk.Label(f, text="학교를 검색하면 이름 목록이 드롭다운에 뜨고, 고르거나 적으면 컴시간에서 실시간으로 찾아 시간표를 채워요 (이름 목록은 저장하지 않아요)",
                  font=("Segoe UI", 9), fg="#5a5f6e", wraplength=570,
                  justify="left").pack(anchor="w", padx=14)
+        # 과목 줄 (위) — 이름이 가려진 학교에서 찾기 쉽게 (사용자 요청)
+        frow = tk.Frame(f)
+        frow.pack(anchor="w", padx=14, pady=(6, 0))
+        tk.Label(frow, text="과목", font=("Segoe UI", 10)).pack(side="left")
+        self._subj_var = tk.StringVar(value="전체")
+        self._subj_box = ttk.Combobox(frow, textvariable=self._subj_var, width=12,
+                                      state="readonly", values=["전체"],
+                                      font=("Segoe UI", 9))
+        self._subj_box.pack(side="left", padx=6)
+        tk.Label(frow, text="과목으로 좁힌 뒤 이름을 적으면 찾기 쉬워요",
+                 font=("Segoe UI", 9), fg="#5a5f6e").pack(side="left", padx=4)
+        # 이름 줄 (아래)
         mrow3 = tk.Frame(f)
-        mrow3.pack(anchor="w", padx=14, pady=(6, 0))
+        mrow3.pack(anchor="w", padx=14, pady=(4, 0))
         tk.Label(mrow3, text="교사 이름", font=("Segoe UI", 10)).pack(side="left")
         self._teacher_var = tk.StringVar(value=(n0.get("teacher") or ""))
         self._teacher_saved = (n0.get("teacher") or "").strip()
@@ -2195,21 +2198,33 @@ class SettingsWindow(tk.Toplevel):
         self._btn(mrow3, "🔍 시간표 자동 찾기", self._comci_find).pack(side="left")
         self.comci_status = tk.Label(mrow3, text="", font=("Segoe UI", 9))
         self.comci_status.pack(side="left", padx=(8, 0))
-        # 과목 필터 — 이름이 가려진 학교에서 찾기 쉽게 (사용자 요청)
-        frow = tk.Frame(f)
-        frow.pack(anchor="w", padx=14, pady=(4, 0))
-        tk.Label(frow, text="과목", font=("Segoe UI", 10)).pack(side="left")
-        self._subj_var = tk.StringVar(value="전체")
-        self._subj_box = ttk.Combobox(frow, textvariable=self._subj_var, width=10,
-                                      state="readonly", values=["전체"],
-                                      font=("Segoe UI", 9))
-        self._subj_box.pack(side="left", padx=6)
-        tk.Label(frow, text="과목을 고르고 이름을 적으면 (또는 비워두면) 후보 목록이 나와요",
-                 font=("Segoe UI", 9), fg="#5a5f6e").pack(side="left", padx=4)
         self._mine_items = [tuple(x) for x in (n0.get("mine") or [])]
         self._mine_chips = tk.Frame(f)
         self._mine_chips.pack(anchor="w", padx=14, pady=(4, 0))
         self._mine_refresh_chips()
+        # 수업 준비 알림 — 내 수업 기준 (사용자 요청)
+        prow = tk.Frame(f)
+        prow.pack(anchor="w", padx=14, pady=(8, 0))
+        tk.Label(prow, text="수업 준비 알림", font=("Segoe UI", 10)).pack(side="left")
+        self.prep_var = tk.StringVar(value=str(self.widget.cfg.get("prep_minutes", 3)))
+        tk.Spinbox(prow, from_=0, to=15, textvariable=self.prep_var, width=3,
+                   font=("Segoe UI", 10)).pack(side="left", padx=4)
+        tk.Label(prow, text="분 전에 다음 과목을 보여줘요 (내 수업 기준)", font=("Segoe UI", 9),
+                 fg="#5a5f6e").pack(side="left")
+
+        # -- 담임 시간표 (학급용) — 학년·반은 담임 학급 시간표용 (사용자 요청) --
+        tk.Label(f, text="담임 시간표 (학급)", font=("Segoe UI", 11, "bold"),
+                 ).pack(anchor="w", padx=14, pady=(14, 2))
+        crow = tk.Frame(f)
+        crow.pack(anchor="w", padx=14)
+        tk.Label(crow, text="학년", font=("Segoe UI", 10)).pack(side="left")
+        self.grade_var = tk.StringVar(value=str(n0.get("grade", "")))
+        tk.Entry(crow, textvariable=self.grade_var, width=4, font=("Segoe UI", 10)).pack(side="left", padx=(4, 12))
+        tk.Label(crow, text="반", font=("Segoe UI", 10)).pack(side="left")
+        self.cls_var = tk.StringVar(value=str(n0.get("cls", "")))
+        tk.Entry(crow, textvariable=self.cls_var, width=4, font=("Segoe UI", 10)).pack(side="left", padx=(4, 12))
+        tk.Label(crow, text="담임이신 학급을 넣으면 학급 시간표가 채워져요",
+                 font=("Segoe UI", 9), fg="#5a5f6e").pack(side="left", padx=4)
 
         # -- NEIS 인증키 (급식·학급 시간표용) --------------------------------
         krow = tk.Frame(f)
@@ -2224,7 +2239,7 @@ class SettingsWindow(tk.Toplevel):
         self._btn(krow, "✓ 인증 확인", self._check_key).pack(side="left")
         self.key_status = tk.Label(krow, text="", font=("Segoe UI", 9))
         self.key_status.pack(side="left", padx=(8, 0))
-        tk.Label(f, text="※ 급식·학급 시간표에 필요 — open.neis.go.kr → [활용가이드 > 인증키 신청] (무료·즉시 발급)",
+        tk.Label(f, text="인증키를 넣으면 급식·학급 시간표가 매일 자동으로 채워져요 — 아침마다 따로 확인할 필요가 없어요.\n발급은 open.neis.go.kr → [활용가이드 > 인증키 신청]에서 무료·즉시 가능해요",
                  font=("Segoe UI", 8), fg="#5a5f6e", justify="left",
                  wraplength=570).pack(anchor="w", padx=14, pady=(4, 0))
 
@@ -2578,6 +2593,7 @@ class SettingsWindow(tk.Toplevel):
         self.school_combo.config(state="readonly",
                                  values=[f"{h['name']} - {h.get('region', '')} ({h['kind']})"
                                          for h in hits])
+        self.school_code_var.set("")   # 새 학교 검색 = 옛 코드 폐기 → 항상 새로 자동 입력 (사용자 요청)
         self.school_combo.current(0)
         self._on_school_picked()      # 학교 확정 → 실시간 검색 준비 (사용자 요청 흐름)
 
@@ -2601,6 +2617,12 @@ class SettingsWindow(tk.Toplevel):
     def _on_school_picked(self, _e=None):
         """학교를 고르면 — 이름 검색용 데이터만 미리 받아둔다.
         (사용자 요청 흐름: 학교 검색 → 이름 실시간 조회 → 시간표 / 명단은 저장하지 않음)"""
+        if _e is not None:
+            # 콤보에서 직접 고른 경우 — 옛 학교코드를 비우고 새 학교로 갱신 (항상 새로)
+            try:
+                self.school_code_var.set("")
+            except Exception:
+                pass
         hit = self._picked_school()
         if not hit:
             return
@@ -2631,13 +2653,16 @@ class SettingsWindow(tk.Toplevel):
 
             def _fill():
                 try:
-                    self.school_code_var.set(str(_h.get("code") or ""))   # 자동으로 찾은 컴시간 코드 표시
+                    self.school_code_var.set(str(_h.get("code") or ""))   # 자동으로 찾은컴시간 코드 — 항상 새로 채움
                 except Exception:
                     pass
+                names = sorted(comci.teacher_list(data))   # 드롭다운용 (화면에만 — 저장하지 않음)
+                if names:
+                    self._teacher_entry.configure(values=names[:300])
                 if subs and hasattr(self, "_subj_box"):
-                    self._subj_box.configure(values=["전체"] + subs)   # 과목만 (명단 X)
+                    self._subj_box.configure(values=["전체"] + subs)
                 self.comci_status.config(
-                    text="✓ 준비 완료 — 이름을 적고 Enter 또는 [🔍] 를 누르면 실시간으로 찾아드려요",
+                    text=f"✓ 준비 완료 — 이름 {len(names)}명 중에서 고르거나 입력해 주세요",
                     fg="#2c6e49")
             _ui(_fill)
         threading.Thread(target=_work, daemon=True).start()
