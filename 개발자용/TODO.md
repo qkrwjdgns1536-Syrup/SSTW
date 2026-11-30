@@ -15,7 +15,7 @@
   SSTW-setup.exe 필수**(교훈: 설치 산출물 파일명은 무조건 ASCII).
 # v2.6.0 (2026-11-29) — 무음 업데이트 + 피드백 6건 전면 반영
 
-- **업데이트 = 완전 무음(쌤보드식)**: installer.iss InitializeSetup 에서 기존 설치를
+- **업데이트 = 완전 무음(자동 교체식)**: installer.iss InitializeSetup 에서 기존 설치를
   감지하면 마법사 없이 /VERYSILENT 재실행 후 앱 재시작(ShouldAutoRun). 무음 자식이
   다시 무음 재실행하지 않도록 IsSilentCmd 가드 필수 — 재귀 주의(1차 시도 실수 교훈).
   검증: 인자 없이 실행 → 마법사 창 0회, 해시 동일, 앱 재시작.

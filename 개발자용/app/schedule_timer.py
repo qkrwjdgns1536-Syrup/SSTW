@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.9.6"
+APP_VERSION = "2.9.7"
 
 
 def _as_int(v, d=0):
@@ -151,7 +151,7 @@ def _as_int(v, d=0):
 
 
 def tw_detect_changes(tweek, who=""):
-    """교사 시간표 변경 감지 (쌤보드식: 학교 시간표 '데이터 변경' 만 강조).
+    """교사 시간표 변경 감지 (학교 시간표 '데이터 변경' 만 강조).
     이전 스냅샷과 비교해 바뀐 칸 {(ymd, 교시)} 반환 — 내부에 스냅샷 저장.
     주의 (사용자 지적): '이름 바꿈·재검색·첫 조회' 로 달라진 시간표는 변경이 아님 —
     강조하지 않는다. 같은 대상의 실제 데이터가 바뀐 칸만 강조."""
@@ -544,7 +544,7 @@ def parse_pasted(text):
 # ---------------------------------------------------------------------------
 
 def run_update_check(root, cfg, status_cb=None, prompt=True):
-    """새 버전을 확인한다 — 쌤보드 방식: 먼저 백그라운드로 내려받아 두고,
+    """새 버전을 확인한다 — 무음 방식: 먼저 백그라운드로 내려받아 두고,
     '준비 완료' 알림에서 [업데이트]를 누르면 즉시 설치·재시작.
     prompt=False면 확인 없이 바로 설치한다. 실패해도 조용히 넘어간다."""
     def work():
@@ -883,7 +883,7 @@ class Widget:
                                    widget_ref=self)
 
     def start_update(self):
-        """알림/메뉴의 [업데이트] — 확인 후 자동 업데이트 (쌤보드 방식)."""
+        """알림/메뉴의 [업데이트] — 확인 후 자동 업데이트 (무음 교체 방식)."""
         ver = self.cfg.get("update_available") or ""
         if not messagebox.askyesno("업데이트",
                                    f"v{ver}으로 업데이트할까요?\n"
@@ -981,7 +981,7 @@ class Widget:
             tweek = {d: sorted((_as_int(p), str(s), str(c)) for p, s, c in (rows or []))
                      for d, rows in (tweek or {}).items()}
             self._teacher_week = tweek
-            # 변경 강조 = 학교 시간표 '데이터 변경' 만 (쌤보드식).
+            # 변경 강조 = 학교 시간표 '데이터 변경' 만 (데이터 변경만).
             # 이름 바꿈/재검색/첫 조회 로 인한 차이는 강조 X (사용자 지적)
             ne = self.cfg.get("neis") or {}
             who = "%s|%s" % (ne.get("teacher_raw") or "", ne.get("teacher") or "")
@@ -1265,7 +1265,7 @@ class Widget:
     def tick(self):
         """1초 주기(축소 동그라미 4초) — 렌더 후 다음 틱을 예약한다."""
         self._render()
-        # 쌤보드식 변경 감지 — 1시간 1회 조용히 재조회 (전력 영향 없음)
+        # 무음 변경 감지 — 1시간 1회 조용히 재조회 (전력 영향 없음)
         try:
             if (self.cfg.get("neis") or {}).get("teacher") and \
                     datetime.now().timestamp() - getattr(self, "_tw_check_ts", 0.0) > 3600:
@@ -1570,6 +1570,27 @@ class NeisWindow(tk.Toplevel):
         self.refresh()
 
 
+class _MONINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+def _monitor_rect_for(x, y):
+    """(x, y) 점이 속한 모니터의 전체 영역 (left, top, w, h) — 듀얼 모니터 대응."""
+    try:
+        pt = wintypes.POINT(int(x), int(y))
+        hmon = ctypes.windll.user32.MonitorFromPoint(pt, 2)  # DEFAULTTONEAREST
+        mi = _MONINFO()
+        mi.cbSize = ctypes.sizeof(_MONINFO)
+        if not ctypes.windll.user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            raise OSError
+        r = mi.rcMonitor
+        return r.left, r.top, r.right - r.left, r.bottom - r.top
+    except Exception:
+        u32 = ctypes.windll.user32
+        return 0, 0, u32.GetSystemMetrics(0), u32.GetSystemMetrics(1)
+
+
 class Fullscreen(tk.Toplevel):
     def __init__(self, parent, widget):
         super().__init__(parent)
@@ -1579,8 +1600,12 @@ class Fullscreen(tk.Toplevel):
         c = widget.scheme
         bg = c["fs_bg"]
         self.configure(bg=bg)
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"{sw}x{sh}+0+0")
+        # 전체화면은 '위젯이 놓인 모니터' 에서! (듀얼 모니터 — 사용자 요청)
+        wroot = widget.root
+        px = wroot.winfo_x() + max(wroot.winfo_width(), 40) // 2
+        py = wroot.winfo_y() + 30
+        mx, my, sw, sh = _monitor_rect_for(px, py)
+        self.geometry(f"{sw}x{sh}+{mx}+{my}")
         apply_layered(self, None, 1.0)   # 색키 없이 전역 투명도만 (Win32 통합 적용)
 
         self.title_lbl = tk.Label(self, text="", fg=c["muted"], bg=bg,
@@ -2201,7 +2226,7 @@ class SettingsWindow(tk.Toplevel):
 
     def _comci_find(self):
         """교사 이름으로 시간표 자동 구성 — 컴시간의 교시별 담당 교사 데이터 사용.
-        (NEIS 에는 교사명이 없어 불가능했던 것 — 쌤보드가 쓰던 방식의 재현)"""
+        (NEIS 에는 교사명이 없어 불가능했던 것 — 기존 앱이 쓰던 방식의 재현)"""
         name = self._teacher_var.get().strip().replace("*", "")
         if not name:
             self.comci_status.config(text="이름을 입력하세요 (예: 홍길동)", fg="#b03a3a")

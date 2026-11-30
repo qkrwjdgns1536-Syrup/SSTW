@@ -242,6 +242,22 @@ class StickyNote(tk.Toplevel):
         self._ime_title = ime_fix.install(self.title_entry, entry_bg, NOTE_TEXT,
                                           ("Malgun Gothic", 9, "bold"))
 
+        # 하단 서식 바 — 구글 Keep식: 글씨 굵게 · 크기 · 체크박스 표시 (사용자 요청)
+        self.bold_on = bool(note.get("bold", False))
+        self.size = max(8, min(20, int(note.get("size", 11) or 11)))
+        self.check_mode = bool(note.get("check", False))
+        self.fmt = tk.Frame(self, bg=self.bg)
+        self.fmt.pack(fill="x", padx=8, pady=(0, 2))
+        self._fmt_btn("B", self._toggle_bold)
+        self._fmt_btn("A−", lambda: self._bump_size(-1))
+        self._fmt_btn("A+", lambda: self._bump_size(1))
+        self.chk_lbl = self._fmt_btn("☑", self._toggle_check)
+        self.chk_lbl.config(fg=NOTE_TEXT if self.check_mode else NOTE_MUTE)
+        self._apply_font()
+        self._sync_check_styles()
+        self.text.bind("<Button-1>", self._on_text_click, add="+")
+        self.text.bind("<Return>", self._on_text_return, add="+")
+
         # 크기 조절: 가장자리 어디든 잡아끌기 (상하좌우 + 모서리)
         self.grip = tk.Label(self, text="◢", bg=self.bg, fg=NOTE_MUTE,
                              font=("Segoe UI", 8), cursor="size_nw_se")
@@ -300,6 +316,97 @@ class StickyNote(tk.Toplevel):
         lbl.bind("<Button-1>", lambda e: cmd())
         lbl.bind("<Enter>", lambda e: lbl.config(fg=NOTE_TEXT))
         lbl.bind("<Leave>", lambda e: lbl.config(fg=NOTE_MUTE))
+
+    # -- 서식: 굵게 · 크기 · 체크박스 (구글 Keep식) ------------------------
+    def _fmt_btn(self, label, cmd):
+        lbl = tk.Label(self.fmt, text=label, bg=self.bg, fg=NOTE_MUTE,
+                       font=("Segoe UI", 10, "bold"), cursor="hand2", padx=8)
+        lbl.pack(side="left")
+        lbl.bind("<Button-1>", lambda e: cmd())
+        lbl.bind("<Enter>", lambda e: lbl.config(fg=NOTE_TEXT))
+        lbl.bind("<Leave>", lambda e: lbl.config(
+            fg=NOTE_TEXT if (label == "☑" and self.check_mode) else NOTE_MUTE))
+        return lbl
+
+    def _apply_font(self):
+        self.text.configure(font=("Malgun Gothic", self.size,
+                                  "bold" if self.bold_on else "normal"))
+
+    def _toggle_bold(self):
+        self.bold_on = not self.bold_on
+        self._apply_font()
+        self.note["bold"] = self.bold_on
+        self.manager.dirty = True
+        self._save_title()
+
+    def _bump_size(self, d):
+        self.size = max(8, min(20, self.size + d))
+        self._apply_font()
+        self.note["size"] = self.size
+        self.manager.dirty = True
+        self._save_title()
+
+    def _toggle_check(self):
+        """구글 Keep '체크박스 표시' — 모든 줄을 ☐/☑ 항목으로 바꾼다."""
+        self.check_mode = not self.check_mode
+        n = int(self.text.index("end-1c").split(".")[0])
+        for ln in range(1, n + 1):
+            raw = self.text.get(f"{ln}.0", f"{ln}.end")
+            if self.check_mode:
+                if raw and not raw.startswith(("☐ ", "☑ ")):
+                    self.text.insert(f"{ln}.0", "☐ ")
+            elif raw.startswith(("☐ ", "☑ ")):
+                self.text.delete(f"{ln}.0", f"{ln}.2")
+        self.chk_lbl.config(fg=NOTE_TEXT if self.check_mode else NOTE_MUTE)
+        self._sync_check_styles()
+        self.note["check"] = self.check_mode
+        self.manager.dirty = True
+        self._save_title()
+
+    def _sync_check_styles(self):
+        self.text.tag_configure("done", foreground=NOTE_MUTE, overstrike=True)
+        n = int(self.text.index("end-1c").split(".")[0])
+        for ln in range(1, n + 1):
+            raw = self.text.get(f"{ln}.0", f"{ln}.end")
+            if raw.startswith("☑ "):
+                self.text.tag_add("done", f"{ln}.0", f"{ln}.end")
+            else:
+                self.text.tag_remove("done", f"{ln}.0", f"{ln}.end")
+
+    def _toggle_line_check(self, line):
+        raw = self.text.get(f"{line}.0", f"{line}.end")
+        if raw.startswith("☐ "):
+            self.text.delete(f"{line}.0", f"{line}.2")
+            self.text.insert(f"{line}.0", "☑ ")
+        elif raw.startswith("☑ "):
+            self.text.delete(f"{line}.0", f"{line}.2")
+            self.text.insert(f"{line}.0", "☐ ")
+        else:
+            return
+        self._sync_check_styles()
+        self.manager.dirty = True
+        self._save_title()
+
+    def _on_text_click(self, e):
+        # 체크박스 칸(왼쪽 좁은 영역) 클릭 = 토글, 그 외 = 평소 커서
+        if self.check_mode and e.x < 36:
+            line = self.text.index(f"@{e.x},{e.y}").split(".")[0]
+            self._toggle_line_check(line)
+            return "break"
+        return None
+
+    def _on_text_return(self, e):
+        # 체크줄에서 Enter = 새 체크줄 자동 (구글 Keep식)
+        if self.check_mode:
+            line = self.text.index("insert linestart").split(".")[0]
+            raw = self.text.get(f"{line}.0", f"{line}.end")
+            if raw.startswith(("☐ ", "☑ ")):
+                self.text.insert("insert", "\n☐ ")
+                self.text.see("insert")
+                self.manager.dirty = True
+                self._save_title()
+                return "break"
+        return None
 
     # -- 메모 색 (🎨) ------------------------------------------------------
     def _style_scrollbar(self):

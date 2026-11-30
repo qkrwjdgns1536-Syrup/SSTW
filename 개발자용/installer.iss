@@ -63,7 +63,7 @@ begin
 end;
 
 // 이미 설치돼 있으면(= 업데이트) 마법사 없이 완전 무음 교체 후 앱 재시작
-// — 쌤보드 방식: 업데이트에 설치 창이 절대 뜨지 않는다
+// — 무음 방식: 업데이트에 설치 창이 절대 뜨지 않는다
 function InitializeSetup(): Boolean;
 var
   appPath, srcexe: String;

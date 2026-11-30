@@ -5,10 +5,10 @@
 NEIS 공식 API 에는 교사 이름이 없다(개인정보) — 그래서 "내 시간표"를
 학급+과목으로 일일이 골라야 했다. 컴시간 서버의 데이터에는 교시별
 담당 교사가 있어, 이름만 넣으면 내 시간표가 자동으로 완성된다.
-(쌤보드·쌤핌이 교사 시간표를 만든 방식 — 쌤보드는 comci 스크래핑이
+(기존 시간표 앱이 교사 시간표를 만든 방식 — 그쪽은 comci 스크래핑이
 막혀 NEIS 로 전환했고, 우리는 2026-11 기준 프로토콜을 직접 복원했다.)
 
-[프로토콜 — 개발자용/쌤보드-분석.md 참고, 2026-11-29 검증]
+[프로토콜 — 개발자용/연동-분석.md 참고, 2026-11-29 검증]
 1) GET  /st (EUC-KR)  → 평문 script 에서 __HourRequestToken 추출
 2) 페이지 난독화(hour-obfuscated-v2/v1)를 실행 없이 XOR 복호화 →
    AES 키 조각(a[2]+a[1]+a[3]+a[0])과 w4lg XOR 키(String.fromCharCode) 추출
@@ -94,11 +94,11 @@ def _session(force=False):
     # 요청 상수도 매 배포 회전 — 페이지에서 동적 추출 (구버전 fallback)
     pr = {}
     for key_, pat_, dflt in (
-            ("path", r"url:'\./(\d+)'", "439525"),
-            ("sp", r"var s7='([\w]+)'\+encodeURIComponent", "14183l"),
-            ("tp", r"q9lB\('([\w]+)'", "46548_"),
-            ("suf", r"btoa\(s\d\+'_?(\d+)'\)", "5141"),
-            ("div", r"var k=(\d+);var r=Math\.floor", "6436")):
+            ("path", r"url:'\./(\d+)'", "826846"),
+            ("sp", r"var s7='([\w]+)'\+encodeURIComponent", "20633l"),
+            ("tp", r"\w+\('(\d+_)'(?:,|\))", "25711_"),
+            ("suf", r"btoa\(s\d\+'_?(\d+)'\)", "3548"),
+            ("div", r"var k=(\d+);var r=Math\.floor", "8383")):
         mm = re.search(pat_, plain)
         pr[key_] = (int(mm.group(1)) if key_ == "div" and mm
                     else (mm.group(1) if mm else dflt))
@@ -315,7 +315,7 @@ def _grid_cells(g):
 
 
 def _split_fields(j):
-    """필드명이 배포마다 회전 — 구조로 식별 (쌤보드 방식).
+    """필드명이 배포마다 회전 — 구조로 식별 (구조 기반 방식).
     반환: {names, subjects, grid, grid_ref, week_base} (못 찾으면 None)"""
     names = subjects = week_base = None
     grids = []
@@ -341,7 +341,7 @@ def _split_fields(j):
     marked = [g for g in grids
               if any(isinstance(x, str) and x.startswith(">")
                      for _c, x in _grid_cells(g))]
-    if marked:                       # '>' 표시 = 변경 반영본 (쌤보드 방식)
+    if marked:                       # '>' 표시 = 변경 반영본 (원본 대비 방식)
         cur = marked[0]
         ref = next((g for g in grids if g is not cur), None)
     elif grids:
@@ -352,7 +352,7 @@ def _split_fields(j):
 
 
 def fetch_timetable(code):
-    """학교 시간표 (구조 기반 파싱 — 필드명 회전에 안 깨짐, 쌤보드 방식)."""
+    """학교 시간표 (구조 기반 파싱 — 필드명 회전에 안 깨짐, 구조 기반 방식)."""
     token, aes, xor_key = _session()
     pr = _CACHE.get("proto") or {}
     j = _cmd_json(f"{pr.get('tp', '46548_')}{int(code)}_0_1_{pr.get('suf', '5141')}",
@@ -381,8 +381,16 @@ def fetch_timetable(code):
     return j
 
 
-def _cell(v):
-    """칸 값 → (교사idx, 과목idx) 또는 None."""
+def _bunri(data):
+    """과목 분리값 (JS: sb % 분리 — 기본 100)."""
+    try:
+        return int(data.get("분리") or 100)
+    except Exception:
+        return 100
+
+
+def _cell(v, bunri=100):
+    """칸 값 → (교사idx, 과목idx) 또는 None. (JS baSplit 규칙)"""
     if v is None or v == 0 or v == "0" or v == "":
         return None
     try:
@@ -393,7 +401,7 @@ def _cell(v):
         return None
     if v <= 0:
         return None
-    return v % 1000, (v // 1000) % 100
+    return v % 1000, (v // 1000) % bunri
 
 
 def _match_names(names, name):
@@ -433,6 +441,7 @@ def teacher_week(data, name):
         mon = datetime.datetime.strptime(base, "%Y-%m-%d").date()
     except Exception:
         mon = None
+    bunri = _bunri(data)
     for yo in range(1, 6):            # 월~금
         for g in range(1, 4):
             for c in range(1, int(banch[g] or 0) + 1):
@@ -441,7 +450,7 @@ def teacher_week(data, name):
                         cell = (data.get("FRA521") or {})[g][c][yo][p]
                     except (IndexError, KeyError, TypeError):
                         continue   # 학급마다 배열 길이가 다를 수 있음
-                    got = _cell(cell)
+                    got = _cell(cell, bunri)
                     if not got or got[0] not in target_idxs:
                         continue
                     subj = data.get("SER497", [])[got[1]] if got[1] < len(data.get("SER497") or []) else ""
@@ -454,7 +463,7 @@ def teacher_week(data, name):
 
 def changed_week(data, name):
     """교사의 변경 교시 {(ymd, 교시)} — '>' 표시 + 구/신 그리드 차이.
-    (쌤보드: 컴시간알리미 시간표 변경 연동 + 변경 강조)"""
+    (컴시간알리미 시간표 변경 연동 + 변경 강조)"""
     names = data.get("AUD886") or []
     matches = _match_names(names, name)
     if not matches:
@@ -467,15 +476,16 @@ def changed_week(data, name):
         return set()
     grid = data.get("FRA521") or []
     ref = data.get("_grid_ref") or []
+    bunri = _bunri(data)
     out = set()
     for (g, c, d, p), v in _grid_cells(grid):
-        got = _cell(v)
+        got = _cell(v, bunri)
         if not got or got[0] not in tidx:
             continue
         marked = isinstance(v, str) and v.startswith(">")
         old = None
         try:
-            old = _cell(ref[g][c][d][p])
+            old = _cell(ref[g][c][d][p], bunri)
         except (IndexError, KeyError, TypeError):
             pass
         if marked or (old is not None and old != got):
