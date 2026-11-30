@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.9.7"
+APP_VERSION = "2.9.8"
 
 
 def _as_int(v, d=0):
@@ -1352,23 +1352,30 @@ class NeisWindow(tk.Toplevel):
             self.attributes("-topmost", True)
         except Exception:
             pass
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         win_w = 430 if mode == "tt" else 330
         self._win_w = win_w
-        # 타이머 바로 아래에 배치 — 클릭한 곳에서 항상 보이게 (사용자: '안 보인다')
+        # 메모처럼 '타이머 바로 아래'에 뜨게 (사용자 요청) — 시간표·급식 모두
         try:
-            # 타이머(루트) 창 기준 배치 — 바로 아래에 붙듯이 (사용자: '너무 멀리')
-            px, py = self.root.winfo_x(), self.root.winfo_y()
-            ph = self.root.winfo_height()
+            wroot = self.widget.root
+            px, py = wroot.winfo_x(), wroot.winfo_y()
+            ph = wroot.winfo_height()
         except Exception:
-            px, py, ph = (sw - win_w) // 2, sh // 2 - 190, 200
-        if mode == "tt":
-            wx, wy = px, py + ph + 8          # 타이머 바로 아래 (같은 왼쪽 정렬)
-        else:
-            wx, wy = px + 430 + 8, py + ph + 8   # 급식은 시간표 오른쪽
-        if wy + 300 > sh - 8:      # 아래가 화면 밖이면 타이머 위로
-            wy = max(8, py - 308)
-        wx = max(8, min(wx, sw - win_w - 8))
+            px, py, ph = 80, 200, 200
+        wy = py + ph + 8                       # 타이머 바로 아래 (같은 왼쪽 정렬)
+        if mode == "meal":
+            # 급식도 타이머 아래 흐름 — 시간표가 떠 있으면 그 아래에 쌓기
+            ttwin = getattr(self.widget, "_tt_win", None)
+            try:
+                if ttwin is not None and ttwin.winfo_exists() and ttwin.winfo_ismapped():
+                    wy = ttwin.winfo_y() + ttwin.winfo_height() + 8
+            except Exception:
+                pass
+        wx = px
+        # 모니터는 위젯이 있는 모니터 기준 (듀얼 모니터 — 주 모니터로 끌려감 방지)
+        mx, my, mw, mh = _monitor_rect_for(px + win_w // 2, py + 30)
+        if wy + 300 > my + mh - 8:      # 아래가 화면 밖이면 타이머 위로
+            wy = max(my + 8, py - 308)
+        wx = max(mx + 8, min(wx, mx + mw - win_w - 8))
         self.geometry(f"{win_w}x300+{wx}+{wy}")
         self.resizable(False, False)
 
@@ -2130,6 +2137,8 @@ class SettingsWindow(tk.Toplevel):
         self._school_entry = tk.Entry(srow, textvariable=self.school_var, width=20,
                                       font=("Segoe UI", 10))
         self._school_entry.pack(side="left", padx=6)
+        # Enter = 검색 (사용자 요청)
+        self._school_entry.bind("<Return>", lambda e: self._search_school())
         self._btn(srow, "검색", self._search_school).pack(side="left")
         self.school_combo = ttk.Combobox(f, state="disabled", width=42, font=("Segoe UI", 9))
         self.school_combo.pack(anchor="w", padx=14, pady=(4, 2))
@@ -2161,14 +2170,26 @@ class SettingsWindow(tk.Toplevel):
         self._teacher_var = tk.StringVar(value=(n0.get("teacher") or ""))
         self._teacher_saved = (n0.get("teacher") or "").strip()
         self._teacher_var.trace_add("write", self._on_teacher_changed)
-        self._teacher_entry = tk.Entry(mrow3, textvariable=self._teacher_var, width=12,
+        self._teacher_entry = ttk.Combobox(mrow3, textvariable=self._teacher_var, width=12,
                  font=("Segoe UI", 10))
         self._teacher_entry.pack(side="left", padx=6)
-        # Enter = 시간표 자동 찾기 (사용자 요청)
+        # Enter = 시간표 자동 찾기 / 목록 선택 = 바로 적용 (사용자 요청)
         self._teacher_entry.bind("<Return>", self._on_teacher_enter)
+        self._teacher_entry.bind("<<ComboboxSelected>>", lambda e: self._comci_find())
         self._btn(mrow3, "🔍 시간표 자동 찾기", self._comci_find).pack(side="left")
         self.comci_status = tk.Label(mrow3, text="", font=("Segoe UI", 9))
         self.comci_status.pack(side="left", padx=(8, 0))
+        # 과목 필터 — 이름이 가려진 학교에서 찾기 쉽게 (사용자 요청)
+        frow = tk.Frame(f)
+        frow.pack(anchor="w", padx=14, pady=(4, 0))
+        tk.Label(frow, text="과목", font=("Segoe UI", 10)).pack(side="left")
+        self._subj_var = tk.StringVar(value="전체")
+        self._subj_box = ttk.Combobox(frow, textvariable=self._subj_var, width=10,
+                                      state="readonly", values=["전체"],
+                                      font=("Segoe UI", 9))
+        self._subj_box.pack(side="left", padx=6)
+        tk.Label(frow, text="과목을 고르고 이름을 적으면 (또는 비워두면) 후보 목록이 나와요",
+                 font=("Segoe UI", 9), fg="#5a5f6e").pack(side="left", padx=4)
         self._mine_items = [tuple(x) for x in (n0.get("mine") or [])]
         self._mine_chips = tk.Frame(f)
         self._mine_chips.pack(anchor="w", padx=14, pady=(4, 0))
@@ -2225,11 +2246,14 @@ class SettingsWindow(tk.Toplevel):
         self._check_key()
 
     def _comci_find(self):
-        """교사 이름으로 시간표 자동 구성 — 컴시간의 교시별 담당 교사 데이터 사용.
+        """교사 이름으로 시간표 자동 구성 (과목 필터 + 후보 드롭다운 — 사용자 요청).
         (NEIS 에는 교사명이 없어 불가능했던 것 — 기존 앱이 쓰던 방식의 재현)"""
         name = self._teacher_var.get().strip().replace("*", "")
-        if not name:
-            self.comci_status.config(text="이름을 입력하세요 (예: 홍길동)", fg="#b03a3a")
+        subj = (self._subj_var.get() or "전체").strip() if hasattr(self, "_subj_var") else "전체"
+        if not name and subj in ("전체", ""):
+            self.comci_status.config(
+                text="이름을 입력하세요 (예: 홍길동) — 또는 과목을 고르면 후보가 나와요",
+                fg="#b03a3a")
             return
         self.comci_status.config(text="컴시간에서 찾는 중…", fg="#5a5f6e")
 
@@ -2248,26 +2272,38 @@ class SettingsWindow(tk.Toplevel):
                     _ui(lambda: self.comci_status.config(
                         text="먼저 학교를 검색해 저장해 주세요", fg="#b03a3a"))
                     return
-                picked, matches, week, mine = None, [], {}, set()
-                for h in comci.school_search(school)[:4]:
-                    try:
-                        data = comci.fetch_timetable(h["code"])
-                        m, w, mi = comci.teacher_week(data, name)
-                    except Exception:
-                        continue
-                    if m:
-                        picked, matches, week, mine = h, m, w, mi
-                        break
-                if not picked:
+                try:
+                    hit, data = self._comci_cached(school)   # 캐시 — 반복 클릭 시 재조회 X
+                except Exception:
                     _ui(lambda: self.comci_status.config(
-                        text=f"✗ '{name}' 선생님을 찾지 못했어요 — 이름 확인 (일부 학교는 이름이 가려져 있어요 — 성+이름 첫 글자만 입력해도 찾아드려요)",
+                        text="컴시간 서버가 응답하지 않아요 — 잠시 후 다시 시도해 주세요",
                         fg="#b03a3a"))
+                    return
+                if not data:
+                    _ui(lambda: self.comci_status.config(
+                        text="이 학교는 컴시간에 아직 시간표가 없어요", fg="#b03a3a"))
+                    return
+                tsj = comci.teacher_subjects(data)
+                subs = sorted({s for ss in tsj.values() for s in ss if s})
+                all_names = comci.teacher_list(data)
+                pool = all_names
+                if subj and subj != "전체":
+                    pool = [t for t in all_names if subj in tsj.get(t, ())]
+                matches = comci._match_names(pool, name) if name else []
+                picked, week, mine = None, {}, set()
+                if len(matches) == 1:
+                    m2, week, mine = comci.teacher_week(data, matches[0])
+                    if m2:
+                        picked, matches = hit, m2
+                if not picked:
+                    cands = sorted(set(matches or pool))
+                    _ui(lambda: self._offer_candidates(cands, subj, subs))
                     return
 
                 def _apply():
                     ne = self.widget.cfg.setdefault("neis", {})
                     ne["teacher"] = matches[0]
-                    ne["teacher_raw"] = name        # 변경 강조 식별용 (마스킹 대비)
+                    ne["teacher_raw"] = name or matches[0]   # 변경 강조 식별용 (마스킹 대비)
                     ne["comci_school"] = picked["code"]
                     # 새 검색 = 새 편성으로 교체 (중복 편성 방지 — 사용자 요청)
                     self._mine_items = [tuple(x) for x in sorted(mine)]
@@ -2287,6 +2323,39 @@ class SettingsWindow(tk.Toplevel):
                 _ui(lambda e=e: self.comci_status.config(
                     text=f"✗ 컴시간 연결 실패 — {e}", fg="#b03a3a"))
         threading.Thread(target=_work, daemon=True).start()
+
+    def _comci_cached(self, school):
+        """학교 시간표 데이터 — 한 번 받아두고 재사용 (반복 클릭이 서버를 막는 문제 방지)."""
+        import comci
+        cache = getattr(self, "_comci_cache", None)
+        if cache and cache[0] == school:
+            return cache[1], cache[2]
+        last_err = None
+        for h in comci.school_search(school)[:4]:
+            try:
+                data = comci.fetch_timetable(h["code"])
+            except Exception as e:
+                last_err = e
+                continue
+            if data.get("AUD886"):
+                self._comci_cache = (school, h, data)
+                return h, data
+        if last_err:
+            raise last_err
+        return None, None
+
+    def _offer_candidates(self, cands, subj, subs):
+        """후보 드롭다운 — 이름이 가려진 학교(조0호)는 목록에서 직접 고르게 (사용자 요청)."""
+        try:
+            if subs and hasattr(self, "_subj_box"):
+                self._subj_box.configure(values=["전체"] + list(subs))
+            self._teacher_entry.configure(values=cands[:300])
+            self.comci_status.config(
+                text=f"후보 {len(cands)}명 — 목록에서 골라 주세요 (과목: {subj or '전체'})",
+                fg="#7a5f00")
+            self._teacher_entry.event_generate("<Down>")   # 드롭다운 바로 열기
+        except Exception:
+            pass
 
     def _check_key(self):
         """입력한 인증키가 진짜인지 실제 API 호출로 확인 — 사용자의 궁금증 해소용."""

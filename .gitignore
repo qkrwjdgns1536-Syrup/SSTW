@@ -1,2 +1,5 @@
-_upd/
 __pycache__/
+_upd/
+/*.exe
+개발자용/dist/
+개발자용/build/

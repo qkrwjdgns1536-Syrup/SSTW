@@ -424,6 +424,28 @@ def _match_names(names, name):
     return out
 
 
+def teacher_list(data):
+    """전체 교사 이름 목록 (마스킹 원문 포함)."""
+    return [n for n in (data.get("AUD886") or []) if n]
+
+
+def teacher_subjects(data):
+    """{교사명: {과목명...}} — 그리드에서 교사-과목 관계 추출 (과목 필터용)."""
+    names = data.get("AUD886") or []
+    subs = data.get("SER497") or []
+    bunri = _bunri(data)
+    out = {}
+    for (_g, _c, _d, _p), v in _grid_cells(data.get("FRA521") or []):
+        got = _cell(v, bunri)
+        if not got:
+            continue
+        t, s = got
+        if 0 <= t < len(names) and names[t]:
+            subj = str(subs[s]) if 0 <= s < len(subs) else ""
+            out.setdefault(names[t], set()).add(subj)
+    return out
+
+
 def teacher_week(data, name):
     """교사 이름으로 주간 시간표 자동 구성.
     반환: (매칭된 이름들, week {ymd: [(교시,과목,"학년-반")]}, mine {(학년,반,과목)})
