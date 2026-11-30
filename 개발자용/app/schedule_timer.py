@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.10.3"
+APP_VERSION = "2.10.4"
 
 
 def _as_int(v, d=0):
@@ -928,13 +928,32 @@ class Widget:
 
     # -- NEIS 시간표 / 급식 -------------------------------------------------
     def _filter_real(self, items):
-        """내 수업 칩(확인된 수업 목록)에 있는 학급-과목만 표시 — 진짜 내 수업 (사용자 요청).
+        """내 수업 칩(확인된 수업 목록)에 있는 학급-과목만 — 진짜 내 수업 (사용자 요청).
         분반·교체 등으로 섞여 들어온 항목(예: 칩엔 3-1 역사A인데 표엔 3-8 역사)은 제외된다."""
         mine = [tuple(x) for x in ((self.cfg.get("neis") or {}).get("mine") or [])]
         if not mine:
             return items
-        allowed = {f"{str(g).strip()}-{str(c).strip()} {str(s).strip()}" for g, c, s in mine}
+        allowed = {f"{str(it[0]).strip()}-{str(it[1]).strip()} {str(it[2]).strip()}"
+                   for it in mine if len(it) >= 3}
         return [(s, c) for s, c in items if f"{str(c).strip()} {str(s).strip()}" in allowed]
+
+    def _filter_week(self, week):
+        """칩 기준 필터를 주 전체에 적용 — 주 전체에서 매치가 0이면(형식 불일치 등)
+        필터를 생략해 빈 시간표가 되지 않도록 한다 (사용자 제보 반영)."""
+        mine = [tuple(x) for x in ((self.cfg.get("neis") or {}).get("mine") or [])]
+        if not mine or not week:
+            return week
+        allowed = {f"{str(it[0]).strip()}-{str(it[1]).strip()} {str(it[2]).strip()}"
+                   for it in mine if len(it) >= 3}
+
+        def ok(row):
+            try:
+                return f"{str(row[2]).strip()} {str(row[1]).strip()}" in allowed
+            except Exception:
+                return False
+        if not any(ok(r) for rows in week.values() for r in (rows or [])):
+            return week      # 매치 0 = 필터 기준과 데이터가 안 맞음 → 원본 표시
+        return {d: [r for r in (rows or []) if ok(r)] for d, rows in week.items()}
 
     def _subject_of(self, block):
         """시간표 블록(예: 3교시)의 오늘 과목 — 수업 준비 알림은 내 수업(교사) 기준 (사용자 요청)."""
@@ -1534,10 +1553,13 @@ class NeisWindow(tk.Toplevel):
             msg = ("학교 정보 설정에서 교사 이름을 입력하고" + chr(10) +
                    "[🔍 시간표 자동 찾기]를 누르면 내 시간표로 볼 수 있어요")
         ymd = datetime.now().strftime("%Y%m%d")
-        if msg is None and w._neis_day != ymd:
-            msg = "가져오는 중…"
         days = neis._week_range(ymd)
         week = w._teacher_week if mine_mode else w._tt_week
+        if mine_mode:
+            week = w._filter_week(week)   # 칩 기준 필터 — 매치 0이면 생략 (빈 표 방지)
+        # 데이터가 이미 있으면(자동 찾기 직후 등) 바로 그린다 — '가져오는 중'에 멈추지 않도록
+        if msg is None and w._neis_day != ymd and not any(week.get(d) for d in days):
+            msg = "가져오는 중…"
         if msg is None and not any(week.get(d) for d in days):
             msg = ("이번 주 시간표가 아직 없어요" + chr(10) +
                    "(방학이거나 아직 등록 전일 수 있어요)")
@@ -1577,7 +1599,6 @@ class NeisWindow(tk.Toplevel):
                 chg = mine_mode and (d, p) in (getattr(w, "_tt_changed", None) or ())
                 if mine_mode:
                     its = [(subj, cls) for pp, subj, cls in dd if _as_int(pp) == p]
-                    its = self._filter_real(its)   # 칩에 있는 수업만 — 진짜 내 수업 (사용자 요청)
                     txt = _merge_period(its)       # 남는 게 여럿이면 한 줄 병합
                 else:
                     txt = dd.get(p, "") or dd.get(str(p), "")
@@ -2394,6 +2415,20 @@ class SettingsWindow(tk.Toplevel):
                     self._teacher_saved = self._teacher_var.get().strip()
                     self._mine_refresh_chips()
                     save_config(self.widget.cfg)
+                    # 위젯 시간표에 즉시 반영 — 자동 구성 직후 시간표가 바로 뜨도록 (사용자 제보: 빈 시간표)
+                    wk = {d: sorted((_as_int(p), str(s), str(c)) for p, s, c in (rows or []))
+                          for d, rows in (week or {}).items()}
+                    who = "%s|%s|comci" % (ne.get("teacher_raw") or "", ne.get("teacher") or "")
+                    self.widget._teacher_week = wk
+                    self.widget._tt_changed = tw_detect_changes(wk, who)
+                    self.widget._last_state = None
+                    self.widget._line_cache = None
+                    for win in (self.widget._tt_win, self.widget._meal_win):
+                        try:
+                            if win is not None and win.winfo_exists():
+                                win.refresh()
+                        except Exception:
+                            pass
                     n_per = sum(len(v) for v in week.values())
                     extra = (f" (동명 {len(matches)}명 — '{matches[0]}' 적용)"
                              if len(matches) > 1 else "")
