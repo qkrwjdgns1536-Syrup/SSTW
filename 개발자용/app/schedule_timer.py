@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.9.9"
+APP_VERSION = "2.9.10"
 
 
 def _as_int(v, d=0):
@@ -2316,7 +2316,7 @@ class SettingsWindow(tk.Toplevel):
                         _ui(lambda: self._offer_candidates(cands, subj, subs))
                     else:
                         _ui(lambda: self.comci_status.config(
-                            text=f"✗ '{name}' 선생님을 실시간 조회에서 찾지 못했어요 — 이름 확인 (가려진 학교는 성+이름 첫 글자로도 찾아져요)",
+                            text=f"✗ '{name}' 선생님을 찾지 못했어요 — 성만(예: 최) 또는 이름 일부로도 찾아드려요",
                             fg="#b03a3a"))
                     return
 
@@ -2347,13 +2347,22 @@ class SettingsWindow(tk.Toplevel):
     def _comci_cached(self, school):
         """조회용 데이터 — 실행 중에만 임시 보관 (반복 클릭이 서버를 막는 문제 방지).
         종료되면 사라진다 — 이름·명단은 디스크에 저장하지 않음 (사용자 원칙).
-        school: 학교명(str) 또는 검색 결과 항목(dict) — 학교가 확정된 경우 dict 로 바로 조회."""
+        school: 학교명(str) 또는 검색 결과 항목(dict — NEIS 결과가 섞여도 컴시간 코드를 자동으로 다시 찾는다)."""
         import comci
-        key = str(school.get("code")) if isinstance(school, dict) else str(school)
+        if isinstance(school, dict):
+            code = school.get("code")
+            name = str(school.get("name") or "")
+            if isinstance(code, int) and not school.get("org"):
+                key, hits = str(code), [school]      # 이미 컴시간 코드
+            else:
+                # NEIS 검색 결과(7자리 코드) — 컴시간 코드를 자동 탐색 (사용자 제보 버그의 뿌리)
+                key, hits = name, comci.school_search(name)[:4]
+        else:
+            key = str(school)
+            hits = comci.school_search(key)[:4]
         cache = getattr(self, "_comci_cache", None)
         if cache and cache[0] == key:
             return cache[1], cache[2]
-        hits = [school] if isinstance(school, dict) else comci.school_search(school)[:4]
         last_err = None
         for h in hits:
             try:
@@ -2621,6 +2630,10 @@ class SettingsWindow(tk.Toplevel):
             subs = sorted({s for ss in tsj.values() for s in ss if s})
 
             def _fill():
+                try:
+                    self.school_code_var.set(str(_h.get("code") or ""))   # 자동으로 찾은 컴시간 코드 표시
+                except Exception:
+                    pass
                 if subs and hasattr(self, "_subj_box"):
                     self._subj_box.configure(values=["전체"] + subs)   # 과목만 (명단 X)
                 self.comci_status.config(

@@ -405,23 +405,38 @@ def _cell(v, bunri=100):
 
 
 def _match_names(names, name):
-    """교사 이름 매칭 — 마스킹('조인*') 대응 (일부 학교는 이름이 가려져 있음).
-    정확 일치 → 마스킹 접두 일치 → 포함 일치 순."""
+    """교사 이름 매칭 — 마스킹('조인*', '조0호') 대응 (일부 학교는 이름이 가려져 있음).
+    정확 일치 → 마스킹 접두 → 마스킹 패턴 → 포함 일치 → 성만 입력 순."""
     key = (name or "").replace("*", "").strip()
     if not key:
         return []
     out = [n for n in names if n and n.replace("*", "").strip() == key]
     if out:
         return out
-    # 마스킹: '조인*' + 입력 '조인호' → 접두 일치로 찾음
+    # 마스킹 접두: '조인*' + 입력 '조인호' → 접두 일치로 찾음
     out = [n for n in names
            if n and "*" in n and n.split("*")[0].strip()
            and key.startswith(n.split("*")[0].strip())]
     if out:
         return out
+    # 마스킹 패턴: 비한글 문자는 와일드카드 (조0호 ↔ 조소호, 최* ↔ 최소라)
+    out = []
+    for n in names:
+        if not n:
+            continue
+        rx = "".join("." if not ("가" <= ch <= "힣") else re.escape(ch) for ch in n)
+        if rx and re.fullmatch(rx, key):
+            out.append(n)
+    if out:
+        return out[:8]
+    # 포함 일치 (성+이름 첫 글자 등)
     if len(key) >= 2:
         out = [n for n in names if n and key in n.replace("*", "").strip()]
-    return out
+        if out:
+            return out[:8]
+    # 성만 입력 (예: 최) — 가려진 이름의 한글 접두사로 매칭
+    out = [n for n in names if n and n.replace("*", "").strip().startswith(key)]
+    return out[:8] if out else []
 
 
 def teacher_list(data):
