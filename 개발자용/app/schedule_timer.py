@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.9.8"
+APP_VERSION = "2.9.9"
 
 
 def _as_int(v, d=0):
@@ -158,7 +158,10 @@ def tw_detect_changes(tweek, who=""):
     path = os.path.join(CONFIG_DIR, "teacher_snap.json")
     new = {d: sorted((_as_int(p), str(s), str(c)) for p, s, c in (tweek.get(d) or []))
            for d in (tweek or {})}
-    ident = "%s|%s" % (who, min(new) if new else "")
+    _h = 0                                  # 이름 원문은 디스크에 남기지 않는다 (사용자 원칙)
+    for ch in (who or ""):
+        _h = (_h * 31 + ord(ch)) & 0xFFFFFFFF
+    ident = "%08x|%s" % (_h, min(new) if new else "")
     old, prev_changed, prev_ident = {}, set(), None
     try:
         with open(path, encoding="utf-8") as f:
@@ -2143,6 +2146,19 @@ class SettingsWindow(tk.Toplevel):
         self.school_combo = ttk.Combobox(f, state="disabled", width=42, font=("Segoe UI", 9))
         self.school_combo.pack(anchor="w", padx=14, pady=(4, 2))
         self._school_hits = []
+        # 학교를 고르면 조회용 데이터만 미리 받아둔다 (이름은 실시간 조회 — 명단 저장 X)
+        self.school_combo.bind("<<ComboboxSelected>>", self._on_school_picked)
+        # 학교코드 직접 입력 — 검색이 안 될 때의 비상 수단 (사용자 요청)
+        ccr = tk.Frame(f)
+        ccr.pack(anchor="w", padx=14, pady=(2, 0))
+        tk.Label(ccr, text="학교코드", font=("Segoe UI", 10)).pack(side="left")
+        self.school_code_var = tk.StringVar(value=str(n0.get("comci_school") or ""))
+        self._school_code_entry = tk.Entry(ccr, textvariable=self.school_code_var, width=8,
+                                           font=("Segoe UI", 10))
+        self._school_code_entry.pack(side="left", padx=6)
+        self._school_code_entry.bind("<Return>", lambda e: self._on_school_picked())
+        tk.Label(ccr, text="선택 — 검색이 안 되면 컴시간 학교코드를 직접 입력 (예: 38707)",
+                 font=("Segoe UI", 9), fg="#5a5f6e").pack(side="left", padx=4)
         crow = tk.Frame(f)
         crow.pack(anchor="w", padx=14, pady=(2, 0))
         tk.Label(crow, text="학년", font=("Segoe UI", 10)).pack(side="left")
@@ -2161,7 +2177,7 @@ class SettingsWindow(tk.Toplevel):
         # -- 내 수업 (교사용) — 교사 이름만 넣으면 자동 구성 --------------------
         tk.Label(f, text="내 수업 (교사용)", font=("Segoe UI", 11, "bold"),
                  ).pack(anchor="w", padx=14, pady=(16, 2))
-        tk.Label(f, text="이름만 넣으면 컴시간에서 내 시간표를 자동으로 채워요 (학급·과목 입력 불필요)",
+        tk.Label(f, text="학교를 검색하고 이름을 적으면 컴시간에서 실시간으로 찾아 시간표를 채워요 — 다른 선생님 이름·명단은 저장하지 않아요",
                  font=("Segoe UI", 9), fg="#5a5f6e", wraplength=570,
                  justify="left").pack(anchor="w", padx=14)
         mrow3 = tk.Frame(f)
@@ -2250,10 +2266,8 @@ class SettingsWindow(tk.Toplevel):
         (NEIS 에는 교사명이 없어 불가능했던 것 — 기존 앱이 쓰던 방식의 재현)"""
         name = self._teacher_var.get().strip().replace("*", "")
         subj = (self._subj_var.get() or "전체").strip() if hasattr(self, "_subj_var") else "전체"
-        if not name and subj in ("전체", ""):
-            self.comci_status.config(
-                text="이름을 입력하세요 (예: 홍길동) — 또는 과목을 고르면 후보가 나와요",
-                fg="#b03a3a")
+        if not name:
+            self.comci_status.config(text="이름을 입력하세요 (예: 홍길동)", fg="#b03a3a")
             return
         self.comci_status.config(text="컴시간에서 찾는 중…", fg="#5a5f6e")
 
@@ -2267,13 +2281,14 @@ class SettingsWindow(tk.Toplevel):
             try:
                 import comci
                 n = dict(self.widget.cfg.get("neis") or {})
-                school = n.get("name") or self.school_var.get().strip()
-                if not school:
+                sel = self._picked_school()        # 학교코드/목록 선택 최우선 (오래된 학교 참조 버그 수정)
+                school = self.school_var.get().strip() or n.get("name")
+                if not (school or sel):
                     _ui(lambda: self.comci_status.config(
-                        text="먼저 학교를 검색해 저장해 주세요", fg="#b03a3a"))
+                        text="먼저 학교를 검색해 주세요", fg="#b03a3a"))
                     return
                 try:
-                    hit, data = self._comci_cached(school)   # 캐시 — 반복 클릭 시 재조회 X
+                    hit, data = self._comci_cached(sel or school)   # 캐시 — 반복 클릭 시 재조회 X
                 except Exception:
                     _ui(lambda: self.comci_status.config(
                         text="컴시간 서버가 응답하지 않아요 — 잠시 후 다시 시도해 주세요",
@@ -2296,8 +2311,13 @@ class SettingsWindow(tk.Toplevel):
                     if m2:
                         picked, matches = hit, m2
                 if not picked:
-                    cands = sorted(set(matches or pool))
-                    _ui(lambda: self._offer_candidates(cands, subj, subs))
+                    cands = sorted(set(matches))
+                    if cands:   # 실시간 조회에서 겹친 이름 소수만 — 명단은 보여주지 않음 (사용자 원칙)
+                        _ui(lambda: self._offer_candidates(cands, subj, subs))
+                    else:
+                        _ui(lambda: self.comci_status.config(
+                            text=f"✗ '{name}' 선생님을 실시간 조회에서 찾지 못했어요 — 이름 확인 (가려진 학교는 성+이름 첫 글자로도 찾아져요)",
+                            fg="#b03a3a"))
                     return
 
                 def _apply():
@@ -2325,33 +2345,37 @@ class SettingsWindow(tk.Toplevel):
         threading.Thread(target=_work, daemon=True).start()
 
     def _comci_cached(self, school):
-        """학교 시간표 데이터 — 한 번 받아두고 재사용 (반복 클릭이 서버를 막는 문제 방지)."""
+        """조회용 데이터 — 실행 중에만 임시 보관 (반복 클릭이 서버를 막는 문제 방지).
+        종료되면 사라진다 — 이름·명단은 디스크에 저장하지 않음 (사용자 원칙).
+        school: 학교명(str) 또는 검색 결과 항목(dict) — 학교가 확정된 경우 dict 로 바로 조회."""
         import comci
+        key = str(school.get("code")) if isinstance(school, dict) else str(school)
         cache = getattr(self, "_comci_cache", None)
-        if cache and cache[0] == school:
+        if cache and cache[0] == key:
             return cache[1], cache[2]
+        hits = [school] if isinstance(school, dict) else comci.school_search(school)[:4]
         last_err = None
-        for h in comci.school_search(school)[:4]:
+        for h in hits:
             try:
                 data = comci.fetch_timetable(h["code"])
             except Exception as e:
                 last_err = e
                 continue
             if data.get("AUD886"):
-                self._comci_cache = (school, h, data)
+                self._comci_cache = (key, h, data)
                 return h, data
         if last_err:
             raise last_err
         return None, None
 
     def _offer_candidates(self, cands, subj, subs):
-        """후보 드롭다운 — 이름이 가려진 학교(조0호)는 목록에서 직접 고르게 (사용자 요청)."""
+        """실시간 조회에서 겹친 이름만 잠깐 보여주고 고르게 — 명단은 저장·표시하지 않음 (사용자 원칙)."""
         try:
             if subs and hasattr(self, "_subj_box"):
                 self._subj_box.configure(values=["전체"] + list(subs))
-            self._teacher_entry.configure(values=cands[:300])
+            self._teacher_entry.configure(values=list(cands[:20]))
             self.comci_status.config(
-                text=f"후보 {len(cands)}명 — 목록에서 골라 주세요 (과목: {subj or '전체'})",
+                text=f"실시간 조회 결과 {len(cands)}명이 겹쳐요 — 목록에서 골라 주세요",
                 fg="#7a5f00")
             self._teacher_entry.event_generate("<Down>")   # 드롭다운 바로 열기
         except Exception:
@@ -2546,6 +2570,64 @@ class SettingsWindow(tk.Toplevel):
                                  values=[f"{h['name']} - {h.get('region', '')} ({h['kind']})"
                                          for h in hits])
         self.school_combo.current(0)
+        self._on_school_picked()      # 학교 확정 → 실시간 검색 준비 (사용자 요청 흐름)
+
+    def _picked_school(self):
+        """확정된 학교 — ① 학교코드 직접 입력 ② 목록에서 선택 ③ 없으면 None.
+        (예전엔 저장된 학교가 먼저 참조돼 다른 학교 명단이 뜨던 버그 수정 — 사용자 제보)"""
+        try:
+            code = self.school_code_var.get().strip()
+        except Exception:
+            code = ""
+        if code.isdigit():
+            return {"code": int(code), "name": f"학교코드 {code}", "region": ""}
+        try:
+            idx = self.school_combo.current()
+            if 0 <= idx < len(self._school_hits):
+                return self._school_hits[idx]
+        except Exception:
+            pass
+        return None
+
+    def _on_school_picked(self, _e=None):
+        """학교를 고르면 — 이름 검색용 데이터만 미리 받아둔다.
+        (사용자 요청 흐름: 학교 검색 → 이름 실시간 조회 → 시간표 / 명단은 저장하지 않음)"""
+        hit = self._picked_school()
+        if not hit:
+            return
+        self.comci_status.config(text="학교 시간표를 준비하는 중…", fg="#5a5f6e")
+
+        def _ui(fn):
+            try:
+                self.after_idle(fn)
+            except RuntimeError:
+                pass
+
+        def _work():
+            try:
+                _h, data = self._comci_cached(hit)
+            except Exception:
+                _ui(lambda: self.comci_status.config(
+                    text="컴시간 서버가 응답하지 않아요 — 잠시 후 다시 시도해 주세요",
+                    fg="#b03a3a"))
+                return
+            if not data:
+                _ui(lambda: self.comci_status.config(
+                    text="이 학교는 컴시간에 아직 없어요 (NEIS 급식·시간표는 그대로 사용 가능)",
+                    fg="#7a5f00"))
+                return
+            import comci
+            tsj = comci.teacher_subjects(data)
+            subs = sorted({s for ss in tsj.values() for s in ss if s})
+
+            def _fill():
+                if subs and hasattr(self, "_subj_box"):
+                    self._subj_box.configure(values=["전체"] + subs)   # 과목만 (명단 X)
+                self.comci_status.config(
+                    text="✓ 준비 완료 — 이름을 적고 Enter 또는 [🔍] 를 누르면 실시간으로 찾아드려요",
+                    fg="#2c6e49")
+            _ui(_fill)
+        threading.Thread(target=_work, daemon=True).start()
 
     def _refresh_time_preview(self):
         """선택한 시간 표시 방식의 예시를 보여준다 (주기 갱신 없음)."""
