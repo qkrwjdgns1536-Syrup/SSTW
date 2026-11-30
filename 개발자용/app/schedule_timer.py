@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.10.2"
+APP_VERSION = "2.10.3"
 
 
 def _as_int(v, d=0):
@@ -927,6 +927,15 @@ class Widget:
         self.notes.new_note(near=self.root)
 
     # -- NEIS 시간표 / 급식 -------------------------------------------------
+    def _filter_real(self, items):
+        """내 수업 칩(확인된 수업 목록)에 있는 학급-과목만 표시 — 진짜 내 수업 (사용자 요청).
+        분반·교체 등으로 섞여 들어온 항목(예: 칩엔 3-1 역사A인데 표엔 3-8 역사)은 제외된다."""
+        mine = [tuple(x) for x in ((self.cfg.get("neis") or {}).get("mine") or [])]
+        if not mine:
+            return items
+        allowed = {f"{str(g).strip()}-{str(c).strip()} {str(s).strip()}" for g, c, s in mine}
+        return [(s, c) for s, c in items if f"{str(c).strip()} {str(s).strip()}" in allowed]
+
     def _subject_of(self, block):
         """시간표 블록(예: 3교시)의 오늘 과목 — 수업 준비 알림은 내 수업(교사) 기준 (사용자 요청)."""
         if not block:
@@ -1568,7 +1577,8 @@ class NeisWindow(tk.Toplevel):
                 chg = mine_mode and (d, p) in (getattr(w, "_tt_changed", None) or ())
                 if mine_mode:
                     its = [(subj, cls) for pp, subj, cls in dd if _as_int(pp) == p]
-                    txt = _merge_period(its)   # 한 교시 여러 항목 = 한 줄 병합 (사용자 요청)
+                    its = self._filter_real(its)   # 칩에 있는 수업만 — 진짜 내 수업 (사용자 요청)
+                    txt = _merge_period(its)       # 남는 게 여럿이면 한 줄 병합
                 else:
                     txt = dd.get(p, "") or dd.get(str(p), "")
                 tk.Label(grid, text=txt,
@@ -2197,7 +2207,7 @@ class SettingsWindow(tk.Toplevel):
         mf = tk.Frame(f, highlightthickness=1, highlightbackground="#c8ccd8",
                       padx=10, pady=8)          # 테두리 박스 — 구역 구분 (사용자 요청)
         mf.pack(anchor="w", padx=14, fill="x")
-        tk.Label(mf, text="학교를 검색하면 이름 목록이 드롭다운에 뜨고, 고르거나 적으면 컴시간에서 실시간으로 찾아 시간표를 채워요 (이름 목록은 저장하지 않아요)",
+        tk.Label(mf, text="학교를 검색하면 이름 목록이 드롭다운에 뜨고, 고르거나 적으면 컴시간에서 실시간으로 찾아 시간표를 채워요 — 칩에 남긴 수업만 시간표에 표시돼요 (×로 빼면 그 수업은 안 뜹니다)",
                  font=("Segoe UI", 9), fg="#5a5f6e", wraplength=550,
                  justify="left").pack(anchor="w")
         self._mine_lock_lbl = tk.Label(mf, text="", font=("Segoe UI", 9, "bold"),
@@ -2696,9 +2706,8 @@ class SettingsWindow(tk.Toplevel):
         """학교코드가 생기기 전에는 내 수업 입력을 잠근다 (로딩 중 표시 — 사용자 요청)."""
         try:
             ready = bool(self.school_code_var.get().strip())
-            state = "readonly" if ready else "disabled"
-            self._subj_box.config(state=state)
-            self._teacher_entry.config(state=state)
+            self._subj_box.config(state="readonly" if ready else "disabled")
+            self._teacher_entry.config(state="normal" if ready else "disabled")   # 직접 입력 가능 (사용자 요청)
             self._find_btn.config(state="normal" if ready else "disabled")
             self._mine_lock_lbl.config(
                 text="" if ready else "학교를 검색하면 여기를 입력할 수 있어요 (학교코드 생성 대기 중…)",
