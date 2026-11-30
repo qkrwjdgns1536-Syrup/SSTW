@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.10.0"
+APP_VERSION = "2.10.1"
 
 
 def _as_int(v, d=0):
@@ -949,6 +949,7 @@ class Widget:
                 week = None          # 실패 = None (기존 데이터 보존)
             tweek = None
             tchg = None
+            tsrc = ""      # 데이터 소스 표식 — 소스가 바뀌면 변경 강조가 오표시되지 않도록
             if n.get("teacher"):
                 # 컴시간 교사 시간표 — 교시별 담당 교사로 자동 구성(교체 수업 포함)
                 try:
@@ -956,23 +957,27 @@ class Widget:
                     cd = comci.fetch_timetable(n.get("comci_school"))
                     _m, tweek, _mi = comci.teacher_week(cd, n["teacher"])
                     tchg = comci.changed_week(cd, n["teacher"])   # 변경 교시 (데이터 내장)
-                    if not tweek:
+                    if tweek:
+                        tsrc = "comci"
+                    else:
                         tweek = None
                 except Exception:
                     tweek = None
             if tweek is None and n.get("mine"):
                 try:
                     tweek = neis.get_teacher_week(n, ymd, force=force)
+                    if tweek:
+                        tsrc = "neis"
                 except Exception:
                     tweek = None
             try:
                 self.root.after_idle(
-                    lambda: self._neis_apply(ymd, data, week, tweek, tchg))
+                    lambda: self._neis_apply(ymd, data, week, tweek, tchg, tsrc))
             except Exception:
                 pass
         threading.Thread(target=_work, daemon=True).start()
 
-    def _neis_apply(self, ymd, data, week=None, tweek=None, tchg=None):
+    def _neis_apply(self, ymd, data, week=None, tweek=None, tchg=None, tsrc=""):
         self._neis_busy = False
         # 빈 데이터라도 "가져오기 완료"로 처리 — 창이 '가져오는 중…'에 멈추지 않도록
         self._neis_day = ymd
@@ -995,7 +1000,8 @@ class Widget:
             # 변경 강조 = 학교 시간표 '데이터 변경' 만 (데이터 변경만).
             # 이름 바꿈/재검색/첫 조회 로 인한 차이는 강조 X (사용자 지적)
             ne = self.cfg.get("neis") or {}
-            who = "%s|%s" % (ne.get("teacher_raw") or "", ne.get("teacher") or "")
+            # 소스 표식 포함 — 소스 전환(컴시간↔NEIS)은 변경이 아니라 다른 기준이므로 강조 X
+            who = "%s|%s|%s" % (ne.get("teacher_raw") or "", ne.get("teacher") or "", tsrc)
             self._tt_changed = tw_detect_changes(tweek, who)
         if data:
             try:
@@ -2161,6 +2167,7 @@ class SettingsWindow(tk.Toplevel):
         self.school_combo = ttk.Combobox(f, state="disabled", width=42, font=("Segoe UI", 9))
         self.school_combo.pack(anchor="w", padx=14, pady=(6, 2))
         self._school_hits = []
+        self._last_comci_code = str(n0.get("comci_school") or "")   # 학교 변경 감지용
         # 학교를 고르면 조회용 데이터를 받아둔다 (이름은 실시간 조회)
         self.school_combo.bind("<<ComboboxSelected>>", self._on_school_picked)
         tk.Label(f, text="학교를 검색하면 학교코드가 자동으로 채워져요 (안 채워지면 직접 입력 — 예: 38707)",
@@ -2239,7 +2246,7 @@ class SettingsWindow(tk.Toplevel):
         self._btn(krow, "✓ 인증 확인", self._check_key).pack(side="left")
         self.key_status = tk.Label(krow, text="", font=("Segoe UI", 9))
         self.key_status.pack(side="left", padx=(8, 0))
-        tk.Label(f, text="인증키를 넣으면 급식·학급 시간표가 매일 자동으로 채워져요 — 아침마다 따로 확인할 필요가 없어요.\n발급은 open.neis.go.kr → [활용가이드 > 인증키 신청]에서 무료·즉시 가능해요",
+        tk.Label(f, text="인증키를 넣으면 급식·학급 시간표가 매일 자동으로 채워져요 — 아침마다 따로 확인할 필요가 없어요.\n인증키는 학교와 상관없이 동작해요 — 다른 학교의 키로도 지정한 학교 데이터를 가져와요.\n발급은 open.neis.go.kr → [활용가이드 > 인증키 신청]에서 무료·즉시 가능해요",
                  font=("Segoe UI", 8), fg="#5a5f6e", justify="left",
                  wraplength=570).pack(anchor="w", padx=14, pady=(4, 0))
 
@@ -2614,6 +2621,27 @@ class SettingsWindow(tk.Toplevel):
             pass
         return None
 
+    def _reset_mine_if_school_changed(self, code):
+        """학교가 바뀌면 이전 학교의 내 수업(이름·칩·스냅샷)을 모두 초기화 (사용자 요청).
+        같은 학교 재검색은 초기화하지 않는다."""
+        code = str(code or "")
+        if not code or code == str(getattr(self, "_last_comci_code", "")):
+            return
+        self._last_comci_code = code
+        try:
+            self._teacher_var.set("")           # 트레이스가 칩도 함께 정리
+            self._teacher_saved = ""
+            self._subj_var.set("전체")
+            self._subj_box.configure(values=["전체"])
+            self._teacher_entry.configure(values=[])
+            self._mine_items = []
+            self._mine_refresh_chips()
+            self.widget._teacher_week = {}
+            self.widget._tt_changed = set()
+            tw_detect_changes({}, "")            # 스냅샷/변경 상태 초기화
+        except Exception:
+            pass
+
     def _on_school_picked(self, _e=None):
         """학교를 고르면 — 이름 검색용 데이터만 미리 받아둔다.
         (사용자 요청 흐름: 학교 검색 → 이름 실시간 조회 → 시간표 / 명단은 저장하지 않음)"""
@@ -2653,7 +2681,8 @@ class SettingsWindow(tk.Toplevel):
 
             def _fill():
                 try:
-                    self.school_code_var.set(str(_h.get("code") or ""))   # 자동으로 찾은컴시간 코드 — 항상 새로 채움
+                    self._reset_mine_if_school_changed(_h.get("code"))   # 학교가 바뀌면 내 수업 초기화
+                    self.school_code_var.set(str(_h.get("code") or ""))   # 자동으로 찾은 컴시간 코드 — 항상 새로 채움
                 except Exception:
                     pass
                 names = sorted(comci.teacher_list(data))   # 드롭다운용 (화면에만 — 저장하지 않음)
