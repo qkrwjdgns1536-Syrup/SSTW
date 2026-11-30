@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.10.1"
+APP_VERSION = "2.10.2"
 
 
 def _as_int(v, d=0):
@@ -148,6 +148,22 @@ def _as_int(v, d=0):
         return int(v)
     except Exception:
         return d
+
+
+def _merge_period(items):
+    """한 교시에 여러 항목(분반·교체 등)이면 한 줄로 병합 — 두 과목이 뜨지 않도록 (사용자 요청).
+    예: 1-9 사회+3-8 역사 → 사회 · 역사 / 3-1 역사A+3-8 역사 → 역사"""
+    if not items:
+        return ""
+    if len(items) == 1:
+        s, c = items[0]
+        return f"{c} {s}"
+    bases = []
+    for s, _c in items:
+        b = re.sub(r"[A-Z]$", "", str(s)).strip()   # 분반 접미사 제거: 역사A → 역사
+        if b and b not in bases:
+            bases.append(b)
+    return " · ".join(bases) if bases else ""
 
 
 def tw_detect_changes(tweek, who=""):
@@ -1488,7 +1504,8 @@ class NeisWindow(tk.Toplevel):
                 return
             parts = []
             for name, menu in w._meal_data:
-                parts.append(f"■ {name}" + chr(10) + menu)
+                nm = str(name).split("@")[0].strip()   # "중식@1" → "중식" (사용자 요청)
+                parts.append(f"■ {nm}" + chr(10) + menu)
             self.body.config(text=chr(10) + chr(10).join(parts))
             n = w.cfg.get("neis") or {}
             self.hint.config(text=f"{n.get('name', '')} · 오늘 급식")
@@ -1550,8 +1567,8 @@ class NeisWindow(tk.Toplevel):
                 dd = week.get(d) or {}
                 chg = mine_mode and (d, p) in (getattr(w, "_tt_changed", None) or ())
                 if mine_mode:
-                    items = [f"{cls} {subj}" for pp, subj, cls in dd if _as_int(pp) == p]
-                    txt = chr(10).join(items) if items else ""
+                    its = [(subj, cls) for pp, subj, cls in dd if _as_int(pp) == p]
+                    txt = _merge_period(its)   # 한 교시 여러 항목 = 한 줄 병합 (사용자 요청)
                 else:
                     txt = dd.get(p, "") or dd.get(str(p), "")
                 tk.Label(grid, text=txt,
@@ -2151,6 +2168,7 @@ class SettingsWindow(tk.Toplevel):
         srow.pack(anchor="w", padx=14)
         tk.Label(srow, text="학교명", font=("Segoe UI", 10)).pack(side="left")
         self.school_var = tk.StringVar(value=n0.get("name", ""))
+        self.school_var.trace_add("write", self._on_school_name_changed)
         self._school_entry = tk.Entry(srow, textvariable=self.school_var, width=18,
                                       font=("Segoe UI", 10))
         self._school_entry.pack(side="left", padx=6)
@@ -2160,6 +2178,7 @@ class SettingsWindow(tk.Toplevel):
         # 학교코드 — 학교명 바로 옆 (사용자 디자인 요청), 검색하면 자동으로 새로 채워짐
         tk.Label(srow, text="학교코드", font=("Segoe UI", 10)).pack(side="left", padx=(14, 0))
         self.school_code_var = tk.StringVar(value=str(n0.get("comci_school") or ""))
+        self.school_code_var.trace_add("write", self._update_mine_lock)
         self._school_code_entry = tk.Entry(srow, textvariable=self.school_code_var, width=8,
                                            font=("Segoe UI", 10))
         self._school_code_entry.pack(side="left", padx=6)
@@ -2175,12 +2194,18 @@ class SettingsWindow(tk.Toplevel):
         # -- 내 수업 (교사용) — 이름을 고르거나 적으면 자동 구성 -------------
         tk.Label(f, text="내 수업 (교사용)", font=("Segoe UI", 11, "bold"),
                  ).pack(anchor="w", padx=14, pady=(14, 2))
-        tk.Label(f, text="학교를 검색하면 이름 목록이 드롭다운에 뜨고, 고르거나 적으면 컴시간에서 실시간으로 찾아 시간표를 채워요 (이름 목록은 저장하지 않아요)",
-                 font=("Segoe UI", 9), fg="#5a5f6e", wraplength=570,
-                 justify="left").pack(anchor="w", padx=14)
+        mf = tk.Frame(f, highlightthickness=1, highlightbackground="#c8ccd8",
+                      padx=10, pady=8)          # 테두리 박스 — 구역 구분 (사용자 요청)
+        mf.pack(anchor="w", padx=14, fill="x")
+        tk.Label(mf, text="학교를 검색하면 이름 목록이 드롭다운에 뜨고, 고르거나 적으면 컴시간에서 실시간으로 찾아 시간표를 채워요 (이름 목록은 저장하지 않아요)",
+                 font=("Segoe UI", 9), fg="#5a5f6e", wraplength=550,
+                 justify="left").pack(anchor="w")
+        self._mine_lock_lbl = tk.Label(mf, text="", font=("Segoe UI", 9, "bold"),
+                                       fg="#b03a3a")
+        self._mine_lock_lbl.pack(anchor="w", pady=(2, 0))
         # 과목 줄 (위) — 이름이 가려진 학교에서 찾기 쉽게 (사용자 요청)
-        frow = tk.Frame(f)
-        frow.pack(anchor="w", padx=14, pady=(6, 0))
+        frow = tk.Frame(mf)
+        frow.pack(anchor="w", pady=(6, 0))
         tk.Label(frow, text="과목", font=("Segoe UI", 10)).pack(side="left")
         self._subj_var = tk.StringVar(value="전체")
         self._subj_box = ttk.Combobox(frow, textvariable=self._subj_var, width=12,
@@ -2190,8 +2215,8 @@ class SettingsWindow(tk.Toplevel):
         tk.Label(frow, text="과목으로 좁힌 뒤 이름을 적으면 찾기 쉬워요",
                  font=("Segoe UI", 9), fg="#5a5f6e").pack(side="left", padx=4)
         # 이름 줄 (아래)
-        mrow3 = tk.Frame(f)
-        mrow3.pack(anchor="w", padx=14, pady=(4, 0))
+        mrow3 = tk.Frame(mf)
+        mrow3.pack(anchor="w", pady=(4, 0))
         tk.Label(mrow3, text="교사 이름", font=("Segoe UI", 10)).pack(side="left")
         self._teacher_var = tk.StringVar(value=(n0.get("teacher") or ""))
         self._teacher_saved = (n0.get("teacher") or "").strip()
@@ -2202,16 +2227,21 @@ class SettingsWindow(tk.Toplevel):
         # Enter = 시간표 자동 찾기 / 목록 선택 = 바로 적용 (사용자 요청)
         self._teacher_entry.bind("<Return>", self._on_teacher_enter)
         self._teacher_entry.bind("<<ComboboxSelected>>", lambda e: self._comci_find())
-        self._btn(mrow3, "🔍 시간표 자동 찾기", self._comci_find).pack(side="left")
-        self.comci_status = tk.Label(mrow3, text="", font=("Segoe UI", 9))
-        self.comci_status.pack(side="left", padx=(8, 0))
-        self._mine_items = [tuple(x) for x in (n0.get("mine") or [])]
-        self._mine_chips = tk.Frame(f)
-        self._mine_chips.pack(anchor="w", padx=14, pady=(4, 0))
+        self._find_btn = self._btn(mrow3, "🔍 시간표 자동 찾기", self._comci_find)
+        self._find_btn.pack(side="left")
+        # 상태 메시지 — 잘리지 않게 별도 줄 + 큰 글씨 (사용자 요청)
+        self.comci_status = tk.Label(mf, text="", font=("Segoe UI", 10, "bold"),
+                                     wraplength=550, justify="left")
+        self.comci_status.pack(anchor="w", pady=(4, 0))
+        # 이름이 비어 있으면 파란 칩을 남기지 않는다 (사용자 요청)
+        self._mine_items = [tuple(x) for x in (n0.get("mine") or [])] \
+            if (n0.get("teacher") or "").strip() else []
+        self._mine_chips = tk.Frame(mf)
+        self._mine_chips.pack(anchor="w", pady=(4, 0))
         self._mine_refresh_chips()
         # 수업 준비 알림 — 내 수업 기준 (사용자 요청)
-        prow = tk.Frame(f)
-        prow.pack(anchor="w", padx=14, pady=(8, 0))
+        prow = tk.Frame(mf)
+        prow.pack(anchor="w", pady=(8, 0))
         tk.Label(prow, text="수업 준비 알림", font=("Segoe UI", 10)).pack(side="left")
         self.prep_var = tk.StringVar(value=str(self.widget.cfg.get("prep_minutes", 3)))
         tk.Spinbox(prow, from_=0, to=15, textvariable=self.prep_var, width=3,
@@ -2255,6 +2285,7 @@ class SettingsWindow(tk.Toplevel):
             ime_fix.install(self._school_entry, "#ffffff", "#202124", ("Segoe UI", 10))
         except Exception:
             pass
+        self._update_mine_lock()   # 초기 상태 — 학교 확정 전이면 내 수업 입력 잠금
 
     # -- 내 수업 (교사용) 도우미 --------------------------------------------
     def _on_teacher_changed(self, *_):
@@ -2621,24 +2652,57 @@ class SettingsWindow(tk.Toplevel):
             pass
         return None
 
+    def _clear_mine(self):
+        """내 수업 전부 초기화 — 이름·칩·스냅샷 (사용자 요청)."""
+        self._teacher_var.set("")           # 트레이스가 칩도 함께 정리
+        self._teacher_saved = ""
+        self._subj_var.set("전체")
+        self._subj_box.configure(values=["전체"])
+        self._teacher_entry.configure(values=[])
+        self._mine_items = []
+        self._mine_refresh_chips()
+        self.widget._teacher_week = {}
+        self.widget._tt_changed = set()
+        tw_detect_changes({}, "")            # 스냅샷/변경 상태 초기화
+
     def _reset_mine_if_school_changed(self, code):
-        """학교가 바뀌면 이전 학교의 내 수업(이름·칩·스냅샷)을 모두 초기화 (사용자 요청).
-        같은 학교 재검색은 초기화하지 않는다."""
+        """학교가 바뀌면 이전 학교의 내 수업을 모두 초기화. 같은 학교 재검색은 유지."""
         code = str(code or "")
         if not code or code == str(getattr(self, "_last_comci_code", "")):
             return
         self._last_comci_code = code
         try:
-            self._teacher_var.set("")           # 트레이스가 칩도 함께 정리
-            self._teacher_saved = ""
-            self._subj_var.set("전체")
-            self._subj_box.configure(values=["전체"])
-            self._teacher_entry.configure(values=[])
-            self._mine_items = []
-            self._mine_refresh_chips()
-            self.widget._teacher_week = {}
-            self.widget._tt_changed = set()
-            tw_detect_changes({}, "")            # 스냅샷/변경 상태 초기화
+            self._clear_mine()
+        except Exception:
+            pass
+
+    def _on_school_name_changed(self, *_):
+        """학교명이 비면 학교코드·학교 목록·내 수업도 함께 비운다 (사용자 요청)."""
+        if self.school_var.get().strip():
+            self._update_mine_lock()
+            return
+        try:
+            self.school_code_var.set("")
+            self._school_hits = []
+            self.school_combo.config(values=[], state="disabled")
+            self._last_comci_code = ""
+            self._clear_mine()
+            self.comci_status.config(text="", fg="#5a5f6e")
+        except Exception:
+            pass
+        self._update_mine_lock()
+
+    def _update_mine_lock(self, *_):
+        """학교코드가 생기기 전에는 내 수업 입력을 잠근다 (로딩 중 표시 — 사용자 요청)."""
+        try:
+            ready = bool(self.school_code_var.get().strip())
+            state = "readonly" if ready else "disabled"
+            self._subj_box.config(state=state)
+            self._teacher_entry.config(state=state)
+            self._find_btn.config(state="normal" if ready else "disabled")
+            self._mine_lock_lbl.config(
+                text="" if ready else "학교를 검색하면 여기를 입력할 수 있어요 (학교코드 생성 대기 중…)",
+                fg="#5a5f6e" if ready else "#b03a3a")
         except Exception:
             pass
 
