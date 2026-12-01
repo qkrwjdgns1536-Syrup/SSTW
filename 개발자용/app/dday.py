@@ -30,6 +30,60 @@ MUTE = "#6b8299"
 PAST = "#8fa6b8"
 TODAY = "#d93025"
 ROW_ALT = "#cfe4f2"
+ENTRY_BG = "#eef6fc"
+ON_ACCENT = "#ffffff"
+
+
+# -- [색 조합] 동기화 (타이머·시간표·급식과 동시 — 사용자 요청) ----------------
+_DEFAULT_COLORS = {k: globals()[k] for k in
+                   ("WIN_BG", "LIST_BG", "HEADER_BG", "BORDER", "ACCENT",
+                    "TEXT", "MUTE", "PAST", "TODAY", "ROW_ALT", "ENTRY_BG",
+                    "ON_ACCENT")}
+_COLOR_KEYS = tuple(_DEFAULT_COLORS)
+
+
+def _hex2rgb(h):
+    h = str(h).lstrip("#")
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _rgb2hex(rgb):
+    return "#%02x%02x%02x" % tuple(max(0, min(255, int(v))) for v in rgb)
+
+
+def _mix(a, b, t):
+    ra, rb = _hex2rgb(a), _hex2rgb(b)
+    return _rgb2hex(tuple(ra[i] + (rb[i] - ra[i]) * t for i in range(3)))
+
+
+def _lum(h):
+    r, g, b = _hex2rgb(h)
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+
+
+def apply_scheme_colors(scheme):
+    """스킴(dict)에 맞춰 D-Day 전역 색을 덮어쓴다. 없으면 기본 복원."""
+    global WIN_BG, LIST_BG, HEADER_BG, BORDER, ACCENT, TEXT, MUTE
+    global PAST, TODAY, ROW_ALT, ENTRY_BG, ON_ACCENT
+    s = scheme or {}
+    bg = s.get("bg") or _DEFAULT_COLORS["WIN_BG"]
+    fg = s.get("fg") or _DEFAULT_COLORS["TEXT"]
+    accent = s.get("accent") or _DEFAULT_COLORS["ACCENT"]
+    track = s.get("track") or _DEFAULT_COLORS["HEADER_BG"]
+    muted = s.get("muted") or _DEFAULT_COLORS["MUTE"]
+    dark = _lum(bg) < 0.5
+    WIN_BG = LIST_BG = bg
+    HEADER_BG = track
+    BORDER = _mix(track, bg, 0.35)
+    ACCENT = accent
+    TEXT = fg
+    MUTE = muted
+    PAST = _mix(fg, bg, 0.5)
+    TODAY = "#ff6b5e" if dark else "#d93025"
+    ROW_ALT = _mix(bg, track, 0.5)
+    ENTRY_BG = _mix(bg, "#ffffff", 0.10 if dark else 0.5)
+    ON_ACCENT = s.get("on_accent") or "#ffffff"
+    return {k: globals()[k] for k in _COLOR_KEYS}
 
 FONT = ("Segoe UI", 10)
 FONT_D = ("Segoe UI", 18, "bold")     # D-42 큰 글씨
@@ -384,6 +438,8 @@ class DdayWindow(tk.Toplevel):
         # 삭제 확인 콜백 — 기본은 yes/no 확인창 (테스트에서 주입 가능)
         self._confirm = confirm if confirm is not None else messagebox.askyesno
         self._rows = []               # (item_id, dday_label) — 날짜 갱신용
+        # [색 조합] 적용 — 타이머·시간표·급식과 동기화 (사용자 요청)
+        self._colors = apply_scheme_colors(getattr(self.widget_ref, "scheme", None))
 
         # 메모처럼: OS 타이틀바 없는 떠 있는 위젯
         self.overrideredirect(True)
@@ -402,7 +458,17 @@ class DdayWindow(tk.Toplevel):
         except Exception:
             sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
             x, y = max(8, sw - 500), max(8, sh // 2 - 220)
+        # 위치 기억 — 사용자가 옮긴 곳에서 다시 열림 (시간표·급식과 동일, 사용자 요청)
+        try:
+            saved = ((self.widget_ref.cfg.get("win_pos") or {}).get("dday") or [])
+            if len(saved) == 2:
+                x, y = int(saved[0]), int(saved[1])
+        except Exception:
+            pass
+        self._last_xy = None
+        self._save_job = None
         self.geometry(f"440x360+{x}+{y}")
+        self.bind("<Configure>", self._on_move)
         self.minsize(MIN_W, MIN_H)
 
         # -- 헤더 (📌 고정 / 드래그 이동 / ✕ 닫기) -------------------------
@@ -428,7 +494,7 @@ class DdayWindow(tk.Toplevel):
         top = tk.Frame(self, bg=WIN_BG, padx=8, pady=6)
         top.pack(fill="x")
         self.ent_title = tk.Entry(top, font=FONT,
-                                  bg="#eef6fc", fg=TEXT,
+                                  bg=ENTRY_BG, fg=TEXT,
                                   insertbackground=TEXT,
                                   relief="solid", bd=1,
                                   highlightthickness=1,
@@ -437,7 +503,7 @@ class DdayWindow(tk.Toplevel):
                             ipady=4)
         _placeholder(self.ent_title, "이름 (예: 겨울방학식)", MUTE)
         self.ent_date = tk.Entry(top, font=FONT, width=11,
-                                 bg="#eef6fc", fg=TEXT, insertbackground=TEXT,
+                                 bg=ENTRY_BG, fg=TEXT, insertbackground=TEXT,
                                  relief="solid", bd=1,
                                  highlightthickness=1,
                                  highlightbackground=BORDER)
@@ -445,17 +511,18 @@ class DdayWindow(tk.Toplevel):
         _placeholder(self.ent_date, "2027-01-07", MUTE)
         self.ent_date.bind("<KeyRelease>", self._auto_hyphen)
         self.cal_btn = tk.Button(top, text="📅", font=FONT, bd=0, relief="flat",
-                                 bg=ACCENT, fg="white", padx=8,
+                                 bg=ACCENT, fg=ON_ACCENT, padx=8,
                                  command=self.toggle_calendar)
         self.cal_btn.pack(side="left", padx=(0, 4))
         btn_add = tk.Button(top, text="추가", font=FONT, command=self.add_from_input,
-                            relief="flat", bg=ACCENT, fg="white",
-                            activebackground="#1557b0", activeforeground="white",
+                            relief="flat", bg=ACCENT, fg=ON_ACCENT,
+                            activebackground=_mix(ACCENT, "#000000", 0.3),
+                            activeforeground=ON_ACCENT,
                             padx=10)
         btn_add.pack(side="left")
         try:
             import ime_fix
-            ime_fix.install(self.ent_title, "#eef6fc", TEXT, FONT)
+            ime_fix.install(self.ent_title, ENTRY_BG, TEXT, FONT)
         except Exception:
             pass
         self.ent_title.bind("<Return>", lambda e: self.add_from_input())
@@ -499,6 +566,73 @@ class DdayWindow(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.rebuild()
+
+    # -- [색 조합] 동기화 (타이머·시간표·급식과 동시 — 사용자 요청) ----------
+    def _remap_colors(self, mapping):
+        """위젯 트리의 옛 색값을 새 색값으로 바꾼다."""
+        attrs = ("bg", "fg", "activebackground", "activeforeground",
+                 "insertbackground", "highlightbackground", "selectbackground",
+                 "selectforeground", "troughcolor")
+
+        def walk(w):
+            for a in attrs:
+                try:
+                    cur = str(w.cget(a))
+                except Exception:
+                    continue
+                if cur in mapping:
+                    try:
+                        w.configure(**{a: mapping[cur]})
+                    except Exception:
+                        pass
+            for ch in w.winfo_children():
+                walk(ch)
+        walk(self)
+
+    def refresh(self):
+        """[색 조합] 변경 즉시 반영 + 목록 갱신 (apply_scheme 에서 호출)."""
+        old = getattr(self, "_colors", None) or {}
+        new = apply_scheme_colors(getattr(self.widget_ref, "scheme", None))
+        mapping = {old[k]: new[k] for k in new
+                   if old.get(k) and old[k] != new[k]}
+        if mapping:
+            self._remap_colors(mapping)
+            try:
+                self.configure(bg=new["WIN_BG"],
+                               highlightbackground=new["BORDER"])
+            except Exception:
+                pass
+        self._colors = new
+        try:
+            self.refresh_days()
+        except Exception:
+            pass
+
+    # -- 위치 기억 (시간표·급식과 동일 — 사용자 요청) ------------------------
+    def _on_move(self, e):
+        if e.widget is not self:
+            return
+        xy = (self.winfo_x(), self.winfo_y())
+        if xy == getattr(self, "_last_xy", None):
+            return
+        self._last_xy = xy
+        try:
+            self.widget_ref.cfg.setdefault("win_pos", {})["dday"] = [xy[0], xy[1]]
+            if self._save_job:
+                try:
+                    self.after_cancel(self._save_job)
+                except Exception:
+                    pass
+            self._save_job = self.after(600, self._save_pos)
+        except Exception:
+            pass
+
+    def _save_pos(self):
+        try:
+            from schedule_timer import save_config
+            save_config(self.widget_ref.cfg)
+        except Exception:
+            pass
 
     def toggle_calendar(self):
         """달력을 열어 날짜를 클릭으로 선택한다."""

@@ -213,7 +213,7 @@ class StickyNote(tk.Toplevel):
         self.body = tk.Frame(self, bg=self.bg)
         self.body.pack(fill="both", expand=True,
                        padx=(8, EDGE + 2), pady=(2, EDGE + 2))
-        self.text = tk.Text(self.body, wrap="word", font=FONT,
+        self.text = tk.Text(self.body, wrap="word", font=FONT, height=3,
                             bg=self.bg, fg=NOTE_TEXT, insertbackground=NOTE_TEXT,
                             selectbackground=NOTE_SEL, selectforeground=NOTE_TEXT,
                             relief="flat", bd=0, highlightthickness=0,
@@ -242,17 +242,23 @@ class StickyNote(tk.Toplevel):
         self._ime_title = ime_fix.install(self.title_entry, entry_bg, NOTE_TEXT,
                                           ("Malgun Gothic", 9, "bold"))
 
-        # 하단 서식 바 — 구글 Keep식: 선택한 글자에만 굵게·크기 적용 (사용자 요청)
+        # 하단 서식 바 — 구글 Keep식: 선택한 글자에만 굵게·크기 적용
+        # before=self.body 로 본문보다 먼저 배치 — 창이 아무리 짧아도 항상 보인다 (사용자 요청)
         self.check_mode = bool(note.get("check", False))
         self.fmt = tk.Frame(self, bg=self.bg)
-        self.fmt.pack(fill="x", padx=8, pady=(0, 2))
+        self.fmt.pack(side="bottom", fill="x", padx=8, pady=(0, 2), before=self.body)
         self._fmt_btn("B", self._toggle_bold)
         self._fmt_btn("A−", lambda: self._bump_size(-1))
         self._fmt_btn("A+", lambda: self._bump_size(1))
-        self.chk_lbl = self._fmt_btn("☑", self._toggle_check)
-        self.chk_lbl.config(fg=NOTE_TEXT if self.check_mode else NOTE_MUTE)
-        tk.Label(self.fmt, text="선택한 글자에만", bg=self.bg, fg=NOTE_MUTE,
-                 font=("Malgun Gothic", 8)).pack(side="left", padx=(6, 0))
+        # 체크박스 = 진짜 체크박스 모양 (사용자 요청)
+        self.check_var = tk.BooleanVar(value=self.check_mode)
+        self.chk_btn = tk.Checkbutton(
+            self.fmt, text="체크박스", variable=self.check_var,
+            command=self._on_checkbtn, bg=self.bg, fg=NOTE_TEXT,
+            activebackground=self.bg, activeforeground=NOTE_TEXT,
+            selectcolor=self.bg, highlightthickness=0, bd=0, relief="flat",
+            font=("Malgun Gothic", 9), cursor="hand2", anchor="w")
+        self.chk_btn.pack(side="left", padx=(6, 0))
         self._init_fmt_tags()
         self._apply_spans(note)
         self._sync_check_styles()
@@ -418,9 +424,17 @@ class StickyNote(tk.Toplevel):
         out.sort()
         return out
 
+    def _on_checkbtn(self):
+        """체크박스 위젯에서 온 토글 — var 상태를 그대로 반영."""
+        self.check_mode = bool(self.check_var.get())
+        self._apply_check_mode()
+
     def _toggle_check(self):
         """구글 Keep '체크박스 표시' — 모든 줄을 ☐/☑ 항목으로 바꾼다."""
         self.check_mode = not self.check_mode
+        self._apply_check_mode()
+
+    def _apply_check_mode(self):
         n = int(self.text.index("end-1c").split(".")[0])
         for ln in range(1, n + 1):
             raw = self.text.get(f"{ln}.0", f"{ln}.end")
@@ -429,7 +443,7 @@ class StickyNote(tk.Toplevel):
                     self.text.insert(f"{ln}.0", "☐ ")
             elif raw.startswith(("☐ ", "☑ ")):
                 self.text.delete(f"{ln}.0", f"{ln}.2")
-        self.chk_lbl.config(fg=NOTE_TEXT if self.check_mode else NOTE_MUTE)
+        self.check_var.set(self.check_mode)
         self._sync_check_styles()
         self.note["check"] = self.check_mode
         self.manager.dirty = True
@@ -437,9 +451,13 @@ class StickyNote(tk.Toplevel):
 
     def _sync_check_styles(self):
         self.text.tag_configure("done", foreground=NOTE_MUTE, overstrike=True)
+        # ☐/☑ 글자는 심볼 폰트 — 진짜 체크박스처럼 보이게 (사용자 요청)
+        self.text.tag_configure("chkbox", font=("Segoe UI Symbol", 12))
         n = int(self.text.index("end-1c").split(".")[0])
         for ln in range(1, n + 1):
             raw = self.text.get(f"{ln}.0", f"{ln}.end")
+            if raw.startswith(("☐ ", "☑ ")):
+                self.text.tag_add("chkbox", f"{ln}.0", f"{ln}.2")
             if raw.startswith("☑ "):
                 self.text.tag_add("done", f"{ln}.0", f"{ln}.end")
             else:
@@ -475,6 +493,7 @@ class StickyNote(tk.Toplevel):
             if raw.startswith(("☐ ", "☑ ")):
                 self.text.insert("insert", "\n☐ ")
                 self.text.see("insert")
+                self._sync_check_styles()
                 self.manager.dirty = True
                 self._save_title()
                 return "break"
