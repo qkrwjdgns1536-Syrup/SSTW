@@ -242,9 +242,7 @@ class StickyNote(tk.Toplevel):
         self._ime_title = ime_fix.install(self.title_entry, entry_bg, NOTE_TEXT,
                                           ("Malgun Gothic", 9, "bold"))
 
-        # 하단 서식 바 — 구글 Keep식: 글씨 굵게 · 크기 · 체크박스 표시 (사용자 요청)
-        self.bold_on = bool(note.get("bold", False))
-        self.size = max(8, min(20, int(note.get("size", 11) or 11)))
+        # 하단 서식 바 — 구글 Keep식: 선택한 글자에만 굵게·크기 적용 (사용자 요청)
         self.check_mode = bool(note.get("check", False))
         self.fmt = tk.Frame(self, bg=self.bg)
         self.fmt.pack(fill="x", padx=8, pady=(0, 2))
@@ -253,7 +251,10 @@ class StickyNote(tk.Toplevel):
         self._fmt_btn("A+", lambda: self._bump_size(1))
         self.chk_lbl = self._fmt_btn("☑", self._toggle_check)
         self.chk_lbl.config(fg=NOTE_TEXT if self.check_mode else NOTE_MUTE)
-        self._apply_font()
+        tk.Label(self.fmt, text="선택한 글자에만", bg=self.bg, fg=NOTE_MUTE,
+                 font=("Malgun Gothic", 8)).pack(side="left", padx=(6, 0))
+        self._init_fmt_tags()
+        self._apply_spans(note)
         self._sync_check_styles()
         self.text.bind("<Button-1>", self._on_text_click, add="+")
         self.text.bind("<Return>", self._on_text_return, add="+")
@@ -328,23 +329,94 @@ class StickyNote(tk.Toplevel):
             fg=NOTE_TEXT if (label == "☑" and self.check_mode) else NOTE_MUTE))
         return lbl
 
-    def _apply_font(self):
-        self.text.configure(font=("Malgun Gothic", self.size,
-                                  "bold" if self.bold_on else "normal"))
+    # -- 서식: 선택한 글자에만 굵게·크기 (사용자 요청: 전체가 아니라 부분 적용) --
+    _SIZES = (9, 11, 13, 16)   # 작게 / 보통 / 크게 / 아주 크게
+
+    def _init_fmt_tags(self):
+        """굵기×크기 조합 태그 8개 (f_굵기크기) — 글자마다 다른 서식 가능."""
+        for w in ("n", "b"):
+            for s in self._SIZES:
+                self.text.tag_configure(
+                    f"f_{w}{s}",
+                    font=("Malgun Gothic", s,
+                          "bold" if w == "b" else "normal"))
+
+    def _fmt_range(self):
+        """대상 범위 — 선택한 글자가 있으면 그것만, 없으면 커서 위치 한 글자."""
+        try:
+            if self.text.tag_ranges("sel"):
+                return (str(self.text.index("sel.first")),
+                        str(self.text.index("sel.last")))
+        except Exception:
+            pass
+        return ("insert", "insert+1c")
+
+    def _fmt_state_at(self, idx):
+        """해당 위치의 현재 (굵기, 크기) — 없으면 기본(보통)."""
+        for t in self.text.tag_names(idx):
+            if t.startswith("f_"):
+                try:
+                    return t[2], int(t[3:])
+                except Exception:
+                    pass
+        return "n", 11
+
+    def _set_fmt(self, weight, size, a, b):
+        for t in list(self.text.tag_names()):
+            if t.startswith("f_"):
+                self.text.tag_remove(t, a, b)
+        self.text.tag_add(f"f_{weight}{size}", a, b)
+        self.text.edit_modified(True)   # 자동 저장 트리거
 
     def _toggle_bold(self):
-        self.bold_on = not self.bold_on
-        self._apply_font()
-        self.note["bold"] = self.bold_on
-        self.manager.dirty = True
-        self._save_title()
+        """선택한 글자만 굵게/해제 (전체 아님 — 사용자 요청)."""
+        a, b = self._fmt_range()
+        w, s = self._fmt_state_at(a)
+        self._set_fmt("b" if w == "n" else "n", s, a, b)
 
     def _bump_size(self, d):
-        self.size = max(8, min(20, self.size + d))
-        self._apply_font()
-        self.note["size"] = self.size
-        self.manager.dirty = True
-        self._save_title()
+        """선택한 글자의 크기만 단계 조절 (전체 아님 — 사용자 요청)."""
+        a, b = self._fmt_range()
+        w, s = self._fmt_state_at(a)
+        sizes = list(self._SIZES)
+        i = min(range(len(sizes)), key=lambda k: abs(sizes[k] - s))
+        i = max(0, min(len(sizes) - 1, i + d))
+        self._set_fmt(w, sizes[i], a, b)
+
+    def _apply_spans(self, note):
+        """저장된 서식(글자 범위별) 복원 + 옛 전체 서식 하위 호환."""
+        spans = note.get("spans") or []
+        for span in spans:
+            try:
+                s, e, tag = int(span[0]), int(span[1]), str(span[2])
+                if tag.startswith("f_") and e > s:
+                    self.text.tag_add(tag, f"1.0+{s}c", f"1.0+{e}c")
+            except Exception:
+                pass
+        if not spans and (note.get("bold") or note.get("size")):
+            w = "b" if note.get("bold") else "n"
+            s = int(note.get("size") or 11)
+            s = min(self._SIZES, key=lambda x: abs(x - s))
+            self.text.tag_add(f"f_{w}{s}", "1.0", "end-1c")
+
+    def _collect_spans(self):
+        """글자 범위별 서식을 오프셋으로 저장 (재시작 후에도 유지)."""
+        out = []
+
+        def off(idx):
+            n = self.text.count("1.0", idx, "chars")
+            return int(n[0]) if isinstance(n, tuple) else int(n or 0)
+
+        for t in sorted(self.text.tag_names()):
+            if not t.startswith("f_"):
+                continue
+            rngs = self.text.tag_ranges(t)
+            for i in range(0, len(rngs) - 1, 2):
+                s, e = off(rngs[i]), off(rngs[i + 1])
+                if e > s:
+                    out.append([s, e, t])
+        out.sort()
+        return out
 
     def _toggle_check(self):
         """구글 Keep '체크박스 표시' — 모든 줄을 ☐/☑ 항목으로 바꾼다."""
@@ -628,6 +700,7 @@ class StickyNote(tk.Toplevel):
     def collect(self):
         """화면의 내용을 메모 데이터에만 반영 (파일 저장은 하지 않음)."""
         self.note["text"] = self.text.get("1.0", "end-1c")
+        self.note["spans"] = self._collect_spans()
         self.note["title"] = self.title_entry.get().strip()
 
     def save_now(self):
