@@ -812,7 +812,9 @@ class NoteManager:
             self._open(note)
 
     def new_note(self, near=None):
-        """새 포스트잇을 만든다 — near가 있으면 그 메모 근처에서, 없으면 화면 가운데."""
+        """새 포스트잇 — 기본은 타이머 바로 아래 (사용자 요청: 주모니터가 아닌 타이머 기준)."""
+        if near is None:
+            near = self.root
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         n = len(self.windows)
         if near is not None:

@@ -77,6 +77,13 @@ def _urlopen_post(url, data, headers=None):
                                             None, None, None, flags, 0)
             if not hreq:
                 raise RuntimeError("request failed")
+            # 타임아웃 — 차단된 네트워크(학교 등)에서 무한 대기로 앱이 멈추는 것 방지 (사용자 제보)
+            tmo = ctypes.c_int(8000)
+            for opt in (2, 5, 6):      # CONNECT/SEND/RECEIVE (ms)
+                try:
+                    _wininet.InternetSetOptionA(hreq, opt, ctypes.byref(tmo), 4)
+                except Exception:
+                    pass
             try:
                 if not _wininet.HttpSendRequestA(
                         hreq, hdrs.encode(), len(hdrs.encode()), data, len(data)):
@@ -117,6 +124,13 @@ def _urlopen(url, token=None, accept=None, out_path=None):
             | _INTERNET_FLAG_NO_UI, 0)
         if not hreq:
             raise RuntimeError("download failed: " + url)
+        # 타임아웃 — 차단된 네트워크(학교 등)에서 무한 대기로 앱이 멈추는 것 방지 (사용자 제보)
+        tmo = ctypes.c_int(8000)
+        for opt in (2, 5, 6):          # CONNECT/SEND/RECEIVE (ms)
+            try:
+                _wininet.InternetSetOptionA(hreq, opt, ctypes.byref(tmo), 4)
+            except Exception:
+                pass
         try:
             buf = ctypes.create_string_buffer(65536)
             got = wintypes.DWORD()

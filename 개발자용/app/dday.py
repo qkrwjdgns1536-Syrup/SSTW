@@ -394,8 +394,15 @@ class DdayWindow(tk.Toplevel):
             self.attributes("-topmost", True)
         except Exception:
             pass
-        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"440x360+{max(8, sw - 500)}+{max(8, sh // 2 - 220)}")
+        # 타이머 기준으로 배치 (사용자 요청: 주모니터가 아닌 타이머 기준)
+        try:
+            px, py = self.master.winfo_x(), self.master.winfo_y()
+            ph = self.master.winfo_height()
+            x, y = px, py + ph + 8
+        except Exception:
+            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+            x, y = max(8, sw - 500), max(8, sh // 2 - 220)
+        self.geometry(f"440x360+{x}+{y}")
         self.minsize(MIN_W, MIN_H)
 
         # -- 헤더 (📌 고정 / 드래그 이동 / ✕ 닫기) -------------------------

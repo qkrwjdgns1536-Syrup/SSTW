@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.10.4"
+APP_VERSION = "2.11.0"
 
 
 def _as_int(v, d=0):
@@ -573,7 +573,7 @@ def run_update_check(root, cfg, status_cb=None, prompt=True):
         try:
             rel = updater.latest_release(cfg.get("update_token") or None)
             if not rel:
-                say("업데이트 확인 실패 — 아직 공개된 새 버전이 없거나 인터넷이 안 되는 상태예요")
+                say("업데이트 확인 실패 — 인터넷이 안 되거나 학교·기관 네트워크에서 GitHub이 차단된 것일 수 있어요 (앱 기능은 그대로 동작해요)")
                 return
             if updater.version_tuple(rel["version"]) <= updater.version_tuple(APP_VERSION):
                 cfg.pop("update_available", None)
@@ -628,7 +628,7 @@ def run_update_check(root, cfg, status_cb=None, prompt=True):
                 return
             offer(path)
         except Exception as ex:
-            say(f"업데이트 확인 실패: {ex}")
+            say(f"업데이트 확인 실패 — 인터넷 연결을 확인해 주세요 ({ex})")
 
     threading.Thread(target=work, daemon=True).start()
 
@@ -1176,6 +1176,13 @@ class Widget:
         self._layout()   # 배경 다시 그리기 + 캐시 초기화
         if self.fullscreen is not None and self.fullscreen.winfo_exists():
             self.fullscreen.restyle()
+        # 색 조합은 시간표·급식·D-Day 창에도 동시에 적용 (사용자 요청)
+        for win in (self._tt_win, self._meal_win, getattr(self, "dday_win", None)):
+            try:
+                if win is not None and win.winfo_exists() and hasattr(win, "refresh"):
+                    win.refresh()
+            except Exception:
+                pass
 
     def _enforce_z(self):
         """고정 해제 창은 항상 맨 아래로 (Win32 로 강제 — Tk 만으로는 안 되는 환경 보완)."""
@@ -1437,7 +1444,17 @@ class NeisWindow(tk.Toplevel):
         if wy + 300 > my + mh - 8:      # 아래가 화면 밖이면 타이머 위로
             wy = max(my + 8, py - 308)
         wx = max(mx + 8, min(wx, mx + mw - win_w - 8))
+        # 창 위치 기억 — 사용자가 옮긴 곳에서 다시 열린다 (사용자 요청)
+        saved = ((self.widget.cfg.get("win_pos") or {}).get(mode) or [])
+        if len(saved) == 2:
+            sx, sy = int(saved[0]), int(saved[1])
+            smx, smy, smw, smh = _monitor_rect_for(sx + win_w // 2, sy + 20)
+            if smx <= sx <= smx + smw - 40 and smy <= sy <= smy + smh - 40:
+                wx, wy = sx, sy
+        self._last_xy = None
+        self._save_job = None
         self.geometry(f"{win_w}x300+{wx}+{wy}")
+        self.bind("<Configure>", self._on_move)
         self.resizable(False, False)
 
         # -- 헤더 (📌 고정 / 드래그 이동 / ✕ 닫기) --
@@ -1485,6 +1502,25 @@ class NeisWindow(tk.Toplevel):
         self._style_seg()
         self.refresh()
 
+    def _on_move(self, e):
+        """창 위치를 기억 — 닫았다가 다시 열 때 같은 위치에서 (사용자 요청)."""
+        if e.widget is not self:
+            return
+        xy = (self.winfo_x(), self.winfo_y())
+        if xy == getattr(self, "_last_xy", None):
+            return
+        self._last_xy = xy
+        try:
+            self.widget.cfg.setdefault("win_pos", {})[self.mode] = [xy[0], xy[1]]
+            if self._save_job:
+                try:
+                    self.after_cancel(self._save_job)
+                except Exception:
+                    pass
+            self._save_job = self.after(600, lambda: save_config(self.widget.cfg))
+        except Exception:
+            pass
+
     def _toggle_pin(self, _e=None):
         self.pinned = not self.pinned
         try:
@@ -1516,6 +1552,15 @@ class NeisWindow(tk.Toplevel):
     def refresh(self):
         w = self.widget
         c = w.scheme
+        try:   # 색 조합을 창 전체에 즉시 반영 (사용자 요청: 3창 동시 테마)
+            self.config(bg=c["bg"])
+            self.header.config(bg=c["track"])
+            for ch in self.header.winfo_children():
+                ch.config(bg=c["track"])
+            self.body.config(bg=c["bg"], fg=c["fg"])
+            self.hint.config(bg=c["bg"], fg=c["muted"])
+        except Exception:
+            pass
         if self.mode == "tt":
             self._render_week(c)
         else:
@@ -2505,17 +2550,29 @@ class SettingsWindow(tk.Toplevel):
             self.key_status.config(text="키가 비어 있어요 — 샘플키라 결과가 5개로 잘립니다",
                                    fg="#b03a3a")
             return
-        self.key_status.config(text="확인 중…", fg="#5a5f6e")
-        self.update_idletasks()
-        try:
-            ok, msg = neis.test_connection(n)
-        except Exception:
-            ok, msg = False, "네트워크 오류로 확인하지 못했어요"
-        if ok:
-            self.key_status.config(text="✓ 인증 성공 — " + msg, fg="#2c6e49")
-            self._scan_classes()   # 키가 맞으면 학급 목록도 바로 새로
-        else:
-            self.key_status.config(text="✗ 인증 실패 — " + msg, fg="#b03a3a")
+        self.key_status.config(text="확인 중… (최대 10초)", fg="#5a5f6e")
+
+        def _ui(fn):
+            try:
+                self.after_idle(fn)
+            except RuntimeError:
+                pass
+
+        def _work():
+            # 백그라운드 확인 — 학교 네트워크가 느려도 앱이 멈추지 않는다 (사용자 제보)
+            try:
+                ok, msg = neis.test_connection(n)
+            except Exception:
+                ok, msg = False, "네트워크 오류 — 학교 네트워크라면 인터넷 연결을 확인해 주세요"
+
+            def _done():
+                if ok:
+                    self.key_status.config(text="✓ 인증 성공 — " + msg, fg="#2c6e49")
+                    self._scan_classes()   # 키가 맞으면 학급 목록도 바로 새로
+                else:
+                    self.key_status.config(text="✗ 인증 실패 — " + msg, fg="#b03a3a")
+            _ui(_done)
+        threading.Thread(target=_work, daemon=True).start()
 
     def _manual_class_add(self):
         """학급 직접 추가(폴백) — 콤보에 넣고 선택까지."""
