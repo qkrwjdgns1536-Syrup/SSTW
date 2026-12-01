@@ -15,8 +15,11 @@ python -m pip install --quiet pyinstaller
 if errorlevel 1 goto :fail
 
 echo [3/4] exe 빌드...
+python gen_ver.py build\file_version.txt
+if errorlevel 1 goto :fail
 python -m PyInstaller --noconfirm --onefile --windowed ^
     --icon "%~dp0assets\icon.ico" ^
+    --version-file "%~dp0build\file_version.txt" ^
     --add-data "%~dp0assets\icon.ico;assets" ^
     --hidden-import memo --hidden-import collapse --hidden-import resize --hidden-import updater --hidden-import ime_fix --hidden-import dday ^
     --exclude-module ssl --exclude-module _ssl --exclude-module hashlib --exclude-module _hashlib ^

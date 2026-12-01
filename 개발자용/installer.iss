@@ -2,7 +2,8 @@
 ; 빌드: build.bat 또는 "ISCC installer.iss"
 
 #define MyAppName "SSTW"
-#define MyAppVersion "2.7.0"
+; 버전은 앱의 APP_VERSION 에서 빌드 시 자동 동기화됨 — gen_ver.py 가 이 줄을 갱신한다 (사용자 제보: 2.7.0 표시 문제)
+#define MyAppVersion "2.11.2"
 #define MyAppPublisher "Schedule Timer Widget"
 #define MyAppExeName "SSTW.exe"
 
