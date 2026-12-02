@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.11.3"
+APP_VERSION = "2.11.4"
 
 
 def _as_int(v, d=0):
@@ -265,10 +265,15 @@ def default_config():
 
 
 def load_config():
-    try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-    except Exception:
+    cfg = None
+    for path in (CONFIG_PATH, CONFIG_PATH + ".bak"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            break
+        except Exception:
+            continue
+    if not isinstance(cfg, dict):
         cfg = default_config()
     d = default_config()
     for k, v in d.items():
@@ -304,12 +309,15 @@ def load_config():
 
 def save_config(cfg):
     os.makedirs(CONFIG_DIR, exist_ok=True)
-    tmp = CONFIG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, CONFIG_PATH)
+    # 원자적 저장 + .bak 유지 — 파일 손상 시 설정 전체가 사라지는 일 방지 (점검 발견)
+    payload = json.dumps(cfg, ensure_ascii=False, indent=2)
+    for target in (CONFIG_PATH, CONFIG_PATH + ".bak"):
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
 
 
 def hm_to_min(s):

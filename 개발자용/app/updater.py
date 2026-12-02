@@ -204,7 +204,8 @@ def download_asset(tag, dest_dir, token=None):
             pass
     # 1순위: gh CLI
     if _gh(["release", "download", tag, "-R", REPO, "-p", ASSET_NAME,
-            "-D", dest_dir, "--clobber"]) is not None and os.path.exists(out):
+            "-D", dest_dir, "--clobber"]) is not None and os.path.exists(out) \
+            and os.path.getsize(out) > 1_000_000:  # 부분 다운로드 차단 (점검 발견)
         return out
     # 2순위: 토큰으로 GitHub API 에셋 직접 다운로드
     if token:
@@ -237,8 +238,15 @@ def apply_update(new_exe):
         bak = cur + ".old"
         if os.path.exists(bak):
             os.remove(bak)
+        # 원자적 교체 — 새 파일을 옆에 완성(fsync) 후 교체 (복사 중 전원 손상 시 구버전 유지)
+        staged = cur + ".new"
+        if os.path.exists(staged):
+            os.remove(staged)
+        shutil.copy2(new_exe, staged)
+        with open(staged, "rb") as f:
+            os.fsync(f.fileno())
         os.rename(cur, bak)
-        shutil.copy2(new_exe, cur)
+        os.replace(staged, cur)
         subprocess.Popen([cur], creationflags=CREATE_NO_WINDOW)
         return True
     except Exception:
@@ -253,10 +261,11 @@ def apply_update(new_exe):
 
 
 def cleanup_old():
-    """이전 버전 exe 잔재(.old) 정리."""
+    """이전 버전 exe 잔재(.old/.new) 정리."""
     try:
-        bak = sys.executable + ".old"
-        if getattr(sys, "frozen", False) and os.path.exists(bak):
-            os.remove(bak)
+        for suffix in (".old", ".new"):
+            bak = sys.executable + suffix
+            if getattr(sys, "frozen", False) and os.path.exists(bak):
+                os.remove(bak)
     except Exception:
         pass
