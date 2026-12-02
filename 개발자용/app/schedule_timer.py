@@ -218,34 +218,12 @@ TIME_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*$")
 # ---------------------------------------------------------------------------
 
 def default_groups():
-    """기본 요일별 시간표.
+    """기본 시간표 — 빈 상태.
 
-    - 화/목: 7교시까지 운영 + 16:30 퇴근
-    - 월/수/금: 6교시까지만 운영 + 16:30 퇴근
+    사용자 요청: 첫 설치 시 모든 설정은 공백에서 시작한다.
+    각 학교 시간표에 맞게 설정에서 직접 구성하거나 NEIS 연동으로 채운다.
     """
-    base = [
-        {"name": "출근", "start": "08:30", "end": "08:40"},
-        {"name": "조회시간", "start": "08:40", "end": "08:50"},
-        {"name": "1교시", "start": "09:00", "end": "09:45"},
-        {"name": "2교시", "start": "09:55", "end": "10:40"},
-        {"name": "3교시", "start": "10:50", "end": "11:35"},
-        {"name": "4교시", "start": "11:45", "end": "12:30"},
-        {"name": "점심시간", "start": "12:30", "end": "13:35"},
-        {"name": "5교시", "start": "13:35", "end": "14:20"},
-        {"name": "6교시", "start": "14:30", "end": "15:15"},
-    ]
-    return [
-        {"name": "월/수/금 시간표", "days": [0, 2, 4],  # 월 · 수 · 금 (목록 맨 위)
-         "blocks": [dict(b) for b in base] + [
-             {"name": "퇴근", "start": "15:15", "end": "16:30"},
-         ]},
-        {"name": "화/목 시간표", "days": [1, 3],    # 화 · 목
-         "blocks": [dict(b) for b in base] + [
-             {"name": "7교시", "start": "15:25", "end": "16:10"},
-             {"name": "퇴근", "start": "16:10", "end": "16:30"},
-         ]},
-    ]
-
+    return []
 
 def default_config():
     return {
@@ -1928,7 +1906,9 @@ class SettingsWindow(tk.Toplevel):
     # -- 그룹 / 행 편집 도우미 ----------------------------------------------
     def _refresh_combo(self):
         self.group_combo["values"] = [g.get("name", "") for g in self.groups]
-        self.group_combo.current(self.group_idx)
+        # 빈 시간표(첫 설치)에서도 안전 — 목록이 없으면 선택을 만들지 않는다 (점검 발견)
+        if self.groups:
+            self.group_combo.current(self.group_idx)
 
     def _collect_rows(self):
         rows = []
@@ -2022,6 +2002,12 @@ class SettingsWindow(tk.Toplevel):
         for child in self.rows_frame.winfo_children():
             child.destroy()
         self.row_entries = []
+        # 빈 시간표(첫 설치) — 안전 가드 + 안내 (점검 발견)
+        if not self.groups:
+            tk.Label(self.rows_frame,
+                     text="아직 시간표가 없어요 — 위 '＋ 새 그룹'으로 시작해 주세요",
+                     fg="#8a8f9e", font=("Segoe UI", 9)).pack(anchor="w", pady=8)
+            return
         for b in self.groups[self.group_idx]["blocks"]:
             self._make_row(b.get("name", ""), b.get("start", ""), b.get("end", ""))
 
