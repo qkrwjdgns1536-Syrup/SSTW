@@ -112,3 +112,26 @@ begin
   DeleteFile(ExpandConstant('{userstartup}\ScheduleTimerWidget.lnk'));
   Result := '';  // 항상 설치 계속 (오류 무시)
 end;
+
+
+// -- 제거 시: 사용자 데이터(학교·시간표·메모·D-Day) 보관/삭제를 선택 (사용자 요청) --
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  DataDir: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    DataDir := ExpandConstant('{userappdata}\SSTW');
+    if DirExists(DataDir) then
+    begin
+      // 무음(업데이트 중 자동 제거)에는 절대 묻지 않고 데이터를 보관한다
+      if UninstallSilent() then
+        exit;
+      if MsgBox('프로그램과 함께 저장된 데이터(학교·시간표·메모·D-Day)도 완전히 삭제할까요?'
+                + #13#10#13#10 + '예 = 데이터까지 모두 삭제 (완전히 지움)'
+                + #13#10 + '아니오 = 데이터는 보관 (다시 설치하면 그대로 복원)',
+                mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        DelTree(DataDir, True, True, True);
+    end;
+  end;
+end;
