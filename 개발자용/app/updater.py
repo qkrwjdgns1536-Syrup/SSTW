@@ -189,6 +189,11 @@ def _resolve_final_url(url, timeout_ms=15000):
 # 공개 다운로드 주소 — gh·토큰 없이 동작 (쌤보드/파일리와 동일한 무인증 공개 URL 방식)
 PUBLIC_DL = f"https://github.com/{REPO}/releases/download"
 PUBLIC_LATEST = f"https://github.com/{REPO}/releases/latest"
+# ③ 2차 미러 — github.com 조차 막힌 학교 대비 (파일리의 자체 CDN 방식).
+#    릴리스 시 release-mirror 브랜치에 exe+version.txt 를 올려 두고 jsDelivr 가 서빙한다.
+MIRROR_DL = f"https://cdn.jsdelivr.net/gh/{REPO}@release-mirror"
+# ④ 업데이트 실패 진단 — 마지막 실패 원인(사용자 표시용)
+LAST_ERROR = ""
 
 def version_tuple(v):
     nums = re.findall(r"\d+", str(v))
@@ -228,8 +233,17 @@ def latest_release(token=None):
                 if m2:
                     return {"version": m2.group(1), "tag": "v" + m2.group(1),
                             "asset_id": None, "body": ""}
+            # 폴백: jsDelivr 미러의 version.txt (github.com 완전 차단 학교 대비)
+            vt = _urlopen(f"{MIRROR_DL}/version.txt", timeout_ms=15000)
+            if vt:
+                m2 = re.search(r"(\d+\.\d+\.\d+)", vt.decode("utf-8", "replace"))
+                if m2:
+                    return {"version": m2.group(1), "tag": "v" + m2.group(1),
+                            "asset_id": None, "body": ""}
         except Exception:
             pass
+        global LAST_ERROR
+        LAST_ERROR = "업데이트 확인 실패 — 공개 URL·미러 모두 연결 실패 (학교·기관 네트워크가 GitHub을 차단했을 수 있어요)"
         return None
     m = re.search(r"(\d+)\.(\d+)\.(\d+)", data["tag_name"])
     if not m:
@@ -259,12 +273,19 @@ def download_asset(tag, dest_dir, token=None):
             return out
     except Exception:
         pass
-    # ② gh CLI
+    # ② jsDelivr 미러 (github.com 차단 학교 대비 — 파일리 방식)
+    try:
+        _urlopen(f"{MIRROR_DL}/SSTW.bin", out_path=out, timeout_ms=30000)  # .bin = jsDelivr .exe 403 우회
+        if os.path.exists(out) and os.path.getsize(out) > 1_000_000:
+            return out
+    except Exception:
+        pass
+    # ③ gh CLI
     if _gh(["release", "download", tag, "-R", REPO, "-p", ASSET_NAME,
             "-D", dest_dir, "--clobber"]) is not None and os.path.exists(out) \
             and os.path.getsize(out) > 1_000_000:  # 부분 다운로드 차단 (점검 발견)
         return out
-    # 2순위: 토큰으로 GitHub API 에셋 직접 다운로드
+    # ④ 토큰으로 GitHub API 에셋 직접 다운로드
     if token:
         try:
             rel = latest_release(token)
@@ -276,6 +297,8 @@ def download_asset(tag, dest_dir, token=None):
                     return out
         except Exception:
             pass
+    global LAST_ERROR
+    LAST_ERROR = "다운로드 실패 — ①공개 URL ②미러 ③gh ④API 모두 실패 (네트워크가 GitHub/jsDelivr를 차단했을 수 있어요)"
     return None
 
 

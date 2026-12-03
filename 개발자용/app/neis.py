@@ -344,6 +344,17 @@ def get_teacher_week(cfg_neis, ymd, force=False, cache=None):
 
 
 
+def cached_fallback(ymd=None):
+    """오프라인 대체 — 가장 최근 캐시 (key, data) 또는 None. ⑥ 캐시 표시용."""
+    try:
+        cache = load_cache()
+    except Exception:
+        return None
+    if not cache:
+        return None
+    k = max(cache)
+    return k, cache[k]
+
 def get_day(cfg_neis, ymd, force=False, cache=None):
     """오늘 시간표+급식을 한 번에. 캐시가 있으면 호출 0회.
 

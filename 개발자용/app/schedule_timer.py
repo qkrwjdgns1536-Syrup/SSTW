@@ -559,7 +559,8 @@ def run_update_check(root, cfg, status_cb=None, prompt=True):
         try:
             rel = updater.latest_release(cfg.get("update_token") or None)
             if not rel:
-                say("업데이트 확인 실패 — 인터넷이 안 되거나 학교·기관 네트워크에서 GitHub이 차단된 것일 수 있어요 (앱 기능은 그대로 동작해요)")
+                say(getattr(updater, "LAST_ERROR", "") or
+                    "업데이트 확인 실패 — 인터넷이 안 되거나 학교·기관 네트워크에서 GitHub이 차단된 것일 수 있어요 (앱 기능은 그대로 동작해요)")
                 return
             if updater.version_tuple(rel["version"]) <= updater.version_tuple(APP_VERSION):
                 cfg.pop("update_available", None)
@@ -610,7 +611,7 @@ def run_update_check(root, cfg, status_cb=None, prompt=True):
             dest = os.path.join(tempfile.gettempdir(), "ScheduleTimerWidget-update")
             path = updater.download_asset(rel["tag"], dest, cfg.get("update_token") or None)
             if not path:
-                say("다운로드에 실패했어요")
+                say(getattr(updater, "LAST_ERROR", "") or "다운로드에 실패했어요")
                 return
             offer(path)
         except Exception as ex:
@@ -973,6 +974,14 @@ class Widget:
                 data = neis.get_day(n, ymd, force=force)
             except Exception:
                 data = None
+            note = ""
+            if data is None:
+                # ⑥ 오프라인 — 가장 최근 캐시를 보여주고 출처를 표시한다
+                fb = neis.cached_fallback(ymd)
+                if fb:
+                    k, data = fb
+                    note = f"오프라인 - {k[:4]}.{k[4:6]}.{k[6:]} 기준 캐시"
+            self._neis_note = note
             try:
                 week = neis.get_week(n, ymd, force=force)
             except Exception:
@@ -1536,6 +1545,13 @@ class NeisWindow(tk.Toplevel):
         self.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
 
     def refresh(self):
+        # ⑥ 오프라인 캐시 표시 — 제목에 출처를 남긴다
+        try:
+            note = getattr(self.widget, "_neis_note", "")
+            base = "급식/시간표"
+            self.title(base + (f"  ·  {note}" if note else ""))
+        except Exception:
+            pass
         w = self.widget
         c = w.scheme
         try:   # 색 조합을 창 전체에 즉시 반영 (사용자 요청: 3창 동시 테마)
@@ -2685,6 +2701,8 @@ class SettingsWindow(tk.Toplevel):
         up_row = tk.Frame(f)
         up_row.pack(anchor="w", padx=14, pady=(6, 2))
         tk.Button(up_row, text="지금 업데이트 확인", command=self.check_update).pack(side="left")
+        tk.Button(up_row, text="📁 백업 내보내기", command=self.export_backup).pack(side="left", padx=(10, 2))
+        tk.Button(up_row, text="📁 백업 가져오기", command=self.import_backup).pack(side="left", padx=2)
         self.update_status = tk.Label(up_row, text=f"현재 버전 v{APP_VERSION}",
                                       font=("Segoe UI", 9), fg="#5a5f6e")
         self.update_status.pack(side="left", padx=10)
@@ -2897,6 +2915,68 @@ class SettingsWindow(tk.Toplevel):
         save_config(self.widget.cfg)
         self.widget.apply_scheme(key)
         self._mark_scheme(key)
+
+    def export_backup(self):
+        """백업 내보내기 — 학교·시간표·메모·D-Day를 파일 1개로 저장 (새 PC 이전용)."""
+        import json as _json
+        from tkinter import filedialog
+        files = {}
+        for name in ("config.json", "notes.json", "ddays.json"):
+            fp = os.path.join(CONFIG_DIR, name)
+            try:
+                with open(fp, "r", encoding="utf-8") as f:
+                    files[name] = _json.load(f)
+            except Exception:
+                files[name] = None
+        path = filedialog.asksaveasfilename(
+            parent=self, title="백업 내보내기",
+            defaultextension=".json",
+            initialfile=f"SSTW-백업-{datetime.now().strftime('%Y%m%d')}.json",
+            filetypes=[("SSTW 백업", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                _json.dump({"app": "SSTW", "backup": 1, "exported":
+                            datetime.now().isoformat(), "files": files}, f,
+                           ensure_ascii=False, indent=1)
+            messagebox.showinfo("백업 완료", f"백업을 저장했어요\n{path}")
+        except Exception as ex:
+            messagebox.showerror("백업 실패", f"저장하지 못했어요\n{ex}")
+
+    def import_backup(self):
+        """백업 가져오기 — 백업 파일을 적용하고 재시작한다."""
+        import json as _json
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(
+            parent=self, title="백업 가져오기",
+            filetypes=[("SSTW 백업", "*.json"), ("모든 파일", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                bk = _json.load(f)
+            files = bk.get("files") or {}
+            if not isinstance(files, dict) or not any(files.values()):
+                raise ValueError("백업 형식이 아니에요")
+            if not messagebox.askyesno(
+                    "백업 적용",
+                    "지금의 학교·시간표·메모·D-Day를 백업 내용으로 바꿔요.\n계속할까요?"):
+                return
+            for name, content in files.items():
+                if content is None or name not in ("config.json", "notes.json", "ddays.json"):
+                    continue
+                with open(os.path.join(CONFIG_DIR, name), "w", encoding="utf-8") as f:
+                    _json.dump(content, f, ensure_ascii=False)
+            if messagebox.askyesno("백업 적용 완료", "재시작하면 백업이 반영돼요.\n지금 재시작할까요?"):
+                try:
+                    os.startfile(sys.executable)
+                except Exception:
+                    pass
+                sys.stdout.flush()
+                os._exit(0)
+        except Exception as ex:
+            messagebox.showerror("백업 실패", f"가져오지 못했어요\n{ex}")
 
     def check_update(self):
         self.update_status.config(text="업데이트 확인 중...")
