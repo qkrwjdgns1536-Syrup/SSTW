@@ -78,7 +78,7 @@ def _urlopen_post(url, data, headers=None):
             if not hreq:
                 raise RuntimeError("request failed")
             # 타임아웃 — 차단된 네트워크(학교 등)에서 무한 대기로 앱이 멈추는 것 방지 (사용자 제보)
-            tmo = ctypes.c_int(8000)
+            tmo = ctypes.c_int(int(timeout_ms))
             for opt in (2, 5, 6):      # CONNECT/SEND/RECEIVE (ms)
                 try:
                     _wininet.InternetSetOptionA(hreq, opt, ctypes.byref(tmo), 4)
@@ -106,7 +106,7 @@ def _urlopen_post(url, data, headers=None):
         _wininet.InternetCloseHandle(inet)
 
 
-def _urlopen(url, token=None, accept=None, out_path=None):
+def _urlopen(url, token=None, accept=None, out_path=None, timeout_ms=8000):
     """WinINet HTTP GET — 성공 시 본문 bytes (out_path 지정 시 파일로 저장)."""
     headers = ""
     if accept:
@@ -156,6 +156,40 @@ def _urlopen(url, token=None, accept=None, out_path=None):
         _wininet.InternetCloseHandle(inet)
 
 
+def _resolve_final_url(url, timeout_ms=15000):
+    """리다이렉트를 따라간 뒤 최종 URL 반환 (실패 시 None).
+    토큰·gh 없이 버전을 확인하는 공개 경로용 — 학교 네트워크 해소."""
+    inet = _wininet.InternetOpenA(b"SSTW", _INTERNET_OPEN_TYPE_PRECONFIG, None, None, 0)
+    if not inet:
+        return None
+    try:
+        hreq = _wininet.InternetOpenUrlA(
+            inet, url.encode(), None, 0,
+            _INTERNET_FLAG_RELOAD | _INTERNET_FLAG_NO_CACHE_WRITE
+            | _INTERNET_FLAG_NO_UI, 0)
+        if not hreq:
+            return None
+        try:
+            tmo = ctypes.c_int(int(timeout_ms))
+            for opt in (2, 5, 6):
+                try:
+                    _wininet.InternetSetOptionA(hreq, opt, ctypes.byref(tmo), 4)
+                except Exception:
+                    pass
+            buf = ctypes.create_string_buffer(2048)
+            ln = wintypes.DWORD(2048)
+            if _wininet.InternetQueryOptionA(hreq, 34, buf, ctypes.byref(ln)):  # INTERNET_OPTION_URL=34
+                return buf.value.decode("utf-8", "replace")
+            return None
+        finally:
+            _wininet.InternetCloseHandle(hreq)
+    finally:
+        _wininet.InternetCloseHandle(inet)
+
+# 공개 다운로드 주소 — gh·토큰 없이 동작 (쌤보드/파일리와 동일한 무인증 공개 URL 방식)
+PUBLIC_DL = f"https://github.com/{REPO}/releases/download"
+PUBLIC_LATEST = f"https://github.com/{REPO}/releases/latest"
+
 def version_tuple(v):
     nums = re.findall(r"\d+", str(v))
     return tuple(int(x) for x in (nums + ["0", "0", "0"])[:3])
@@ -172,14 +206,30 @@ def latest_release(token=None):
             data = json.loads(raw)
         except Exception:
             data = None
-    if data is None:
-        if not token:
-            return None
+    if data is None and token:
         try:
             data = json.loads(_urlopen(API_LATEST, token))
         except Exception:
-            return None
+            data = None
     if not data or not data.get("tag_name"):
+        # ③ 공개 리다이렉트 — /releases/latest 가 /releases/tag/vX.Y.Z 로 넘어간다
+        #    학교 PC에서는 gh·토큰이 없어 이 경로가 유일하게 동작한다 (핵심 해소)
+        try:
+            final = _resolve_final_url(PUBLIC_LATEST)
+            if final:
+                m2 = re.search(r"/tag/v?(\d+\.\d+\.\d+)", final)
+                if m2:
+                    return {"version": m2.group(1), "tag": "v" + m2.group(1),
+                            "asset_id": None, "body": ""}
+            # 폴백: 릴리스 페이지 HTML 에서 태그 파싱 (리다이렉트 URL 을 못 얻어도 동작)
+            html = _urlopen(PUBLIC_LATEST, timeout_ms=15000)
+            if html:
+                m2 = re.search(r"/releases/tag/v?(\d+\.\d+\.\d+)", html.decode("utf-8", "replace"))
+                if m2:
+                    return {"version": m2.group(1), "tag": "v" + m2.group(1),
+                            "asset_id": None, "body": ""}
+        except Exception:
+            pass
         return None
     m = re.search(r"(\d+)\.(\d+)\.(\d+)", data["tag_name"])
     if not m:
@@ -202,7 +252,14 @@ def download_asset(tag, dest_dir, token=None):
             os.remove(out)
         except Exception:
             pass
-    # 1순위: gh CLI
+    # ① 공개 URL 직접 다운로드 — gh·토큰 없이 동작 (학교 네트워크 해소 핵심)
+    try:
+        _urlopen(f"{PUBLIC_DL}/{tag}/{ASSET_NAME}", out_path=out, timeout_ms=30000)
+        if os.path.exists(out) and os.path.getsize(out) > 1_000_000:  # 부분 다운로드 차단 (점검 발견)
+            return out
+    except Exception:
+        pass
+    # ② gh CLI
     if _gh(["release", "download", tag, "-R", REPO, "-p", ASSET_NAME,
             "-D", dest_dir, "--clobber"]) is not None and os.path.exists(out) \
             and os.path.getsize(out) > 1_000_000:  # 부분 다운로드 차단 (점검 발견)
@@ -213,7 +270,8 @@ def download_asset(tag, dest_dir, token=None):
             rel = latest_release(token)
             if rel and rel.get("asset_id"):
                 _urlopen(f"https://api.github.com/repos/{REPO}/releases/assets/{rel['asset_id']}",
-                         token, accept="application/octet-stream", out_path=out)
+                         token, accept="application/octet-stream", out_path=out,
+                         timeout_ms=30000)
                 if os.path.exists(out) and os.path.getsize(out) > 1_000_000:
                     return out
         except Exception:
