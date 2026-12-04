@@ -1,5 +1,14 @@
 # -*- coding: utf-8 -*-
-"""한글 IME 인라인 조합 — v2.10 (흰 조합창 제거 + 글자 순서 버그 수정).
+"""한글 IME 인라인 조합 — v2.12 (흰 조합창 근본 해결: 조합 메시지를 기본 처리로 넘기지 않음).
+
+[v2.12 근본 원인] Tk 8.6 TkWinChildProc 는 GCS_RESULTSTR 가 없는 WM_IME_COMPOSITION 을
+DefWindowProcW 로 넘기고, 그러면 IME 가 자체 흰 조합창을 그린다. 예전 코드는 확정 글자가
+섞인 메시지만 가로채서 "입"(확정+조합)은 인라인, "력"(조합만)은 흰 상자였다.
+또 Text 가 다시 그려질 때마다 Tk_SetCaretPos 가 조합창 위치를 커서로 되돌려
+'화면 밖 유배'가 무력화됐다. → START/COMPOSITION/END 를 전부 직접 처리하고 0 반환.
+자세한 내용은 ImeComposer._proc 설명 참고.
+
+(이하 v2.10 기록)
 
 [문제의 원인 — v2.9.x]
 Tk 는 WM_IME_COMPOSITION 에 '확정 문자열(GCS_RESULTSTR)' 이 오면 그 글자를
@@ -91,6 +100,11 @@ imm32.ImmSetCompositionWindow.argtypes = (HIMC, ctypes.POINTER(_COMPOSITIONFORM)
 imm32.ImmSetCompositionWindow.restype = wintypes.BOOL
 imm32.ImmSetCandidateWindow.argtypes = (HIMC, ctypes.POINTER(_CANDIDATEFORM))
 imm32.ImmSetCandidateWindow.restype = wintypes.BOOL
+imm32.ImmNotifyIME.argtypes = (HIMC, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
+imm32.ImmNotifyIME.restype = wintypes.BOOL
+NI_COMPOSITIONSTR = 0x0015
+CPS_COMPLETE = 0x0001
+CPS_CANCEL = 0x0004
 
 
 def _debug_on():
@@ -136,7 +150,9 @@ class ImeComposer:
         self._install()
         try:
             widget.bind("<Destroy>", self._on_destroy, add="+")
-            widget.bind("<FocusOut>", lambda e: self._remove_comp(), add="+")
+            # [v2.12] 포커스가 떠날 때 조합 중 글자를 '지우지' 않고 확정한다.
+            # 예전엔 _remove_comp 라서 "안녕" 입력 중 제목칸을 누르면 "녕"이 사라졌다.
+            widget.bind("<FocusOut>", lambda e: self.commit_comp(), add="+")
         except Exception:
             pass
         widget._ime_composer = self     # 위젯이 살아 있는 동안 참조 유지
@@ -168,6 +184,25 @@ class ImeComposer:
 
     # -- 창 프로시저 -------------------------------------------------------
     def _proc(self, hwnd, msg, wp, lp, uid, ref):
+        """[v2.12 근본 수정] 조합 3종 메시지는 Tk/DefWindowProc 에 절대 넘기지 않는다.
+
+        흰 상자의 정체 (Tk 8.6 win/tkWinX.c 원본으로 확인):
+          TkWinChildProc 의 WM_IME_COMPOSITION 처리는
+              if (HandleIMEComposition(...) == 0) DefWindowProcW(...)
+          이고 HandleIMEComposition 은 GCS_RESULTSTR 가 없으면 0 을 돌려준다.
+          즉 '조합 중(GCS_COMPSTR 만)' 메시지는 전부 DefWindowProcW 로 가고,
+          DefWindowProcW 는 이를 기본 IME 창에 넘겨 **IME 자체의 흰 조합창**을 그린다.
+          예전 코드는 RESULTSTR 가 섞인 메시지만 return 0 하고 나머지는 넘겼다.
+          → "입"(확정과 다음 조합이 같이 온 메시지)은 인라인,
+            "력"(조합만 온 메시지)은 흰 상자 — 사용자가 본 증상과 정확히 일치.
+          또 Text 가 다시 그려질 때마다 Tk_SetCaretPos 가
+          ImmSetCompositionWindow(커서 위치) 를 불러 '화면 밖 유배'를 매번 되돌렸다
+          → 흰 상자가 커서 바로 옆에 나타난 이유.
+
+        해결: START/COMPOSITION/END 를 우리가 처리하고 0 을 돌려준다.
+        기본 IME 창이 조합 사실 자체를 모르므로 조합창을 그릴 수 없다.
+        (후보창·한자 변환은 WM_IME_NOTIFY 경로라 그대로 동작한다.)
+        """
         try:
             if msg == WM_IME_SETCONTEXT:
                 # 조합창·안내창만 숨기고 후보창(한자 목록)은 남긴다
@@ -175,20 +210,24 @@ class ImeComposer:
                 lp = int(lp) & ~(ISC_SHOWUICOMPOSITIONWINDOW | ISC_SHOWUIGUIDELINE)
             elif msg == WM_IME_STARTCOMPOSITION:
                 _dlog("START", hwnd)
-                self._comp_len = 0
+                self._remove_comp()
                 self._begin()
                 self._offscreen(hwnd)
                 self._place_candidate(hwnd)
+                return 0
             elif msg == WM_IME_COMPOSITION:
+                self.handle_composition(int(lp) & 0xFFFFFFFF)
                 self._offscreen(hwnd)
                 self._place_candidate(hwnd)
-                if self.handle_composition(int(lp) & 0xFFFFFFFF):
-                    return 0          # 확정 글자는 우리가 넣었다 — Tk 중복 삽입 방지
+                return 0              # 조합 중이든 확정이든 기본 처리로 넘기지 않는다
             elif msg == WM_IME_ENDCOMPOSITION:
                 _dlog("END", hwnd)
                 self._remove_comp()
+                return 0
         except Exception as ex:
             _dlog("proc-error", hwnd, repr(ex))
+            if msg in (WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION):
+                return 0
         return _DefSubclassProc(hwnd, msg, wp, lp)
 
     def handle_composition(self, flags, read=None):
@@ -205,6 +244,10 @@ class ImeComposer:
             _dlog("RESULT", self.hwnd, result)
         if flags & GCS_COMPSTR:
             self._show_comp(read(GCS_COMPSTR))
+        elif flags == 0:
+            # lParam 0 = 조합 취소(백스페이스로 마지막 자모 삭제 등) — 남은 조합 글자 정리
+            # (커서 이동 등 다른 플래그만 온 경우는 그대로 둔다)
+            self._remove_comp()
         return handled
 
     # -- IME 창 위치 -------------------------------------------------------
@@ -371,6 +414,49 @@ class ImeComposer:
         finally:
             self._comp_len = 0
             self._undo_restore(prev)
+
+    def commit_comp(self):
+        """조합 중 글자를 그대로 확정한다 (포커스 이동·창 닫기 직전 등).
+
+        1) IME 에 '지금 확정' 을 요청 — 대부분 IME 는 즉시 GCS_RESULTSTR 를 보내고
+           _proc 가 평소처럼 처리한다.
+        2) 그래도 인라인 글자가 남아 있으면(IME 가 응답 안 함) 화면의 글자를
+           확정 글자로 바꾸고, IME 쪽 조합은 취소해 나중에 중복 삽입되지 않게 한다.
+        """
+        if not self._comp_len or not self._alive():
+            return
+        self._notify(CPS_COMPLETE)
+        if not self._comp_len:
+            return
+        w = self.widget
+        try:
+            if self.is_text:
+                w.tag_remove(COMP_TAG, ANCHOR, f"{ANCHOR}+{self._comp_len}c")
+                # 실행 취소 기록에 남도록 지웠다가 다시 넣는다
+                s = w.get(ANCHOR, f"{ANCHOR}+{self._comp_len}c")
+                prev = self._undo_off()
+                try:
+                    w.delete(ANCHOR, f"{ANCHOR}+{self._comp_len}c")
+                finally:
+                    self._undo_restore(prev)
+                w.insert(ANCHOR, s)
+            # Entry 는 이미 일반 글자로 들어가 있다
+        except Exception as ex:
+            _dlog("commit-comp-error", self.hwnd, repr(ex))
+        self._comp_len = 0
+        self._notify(CPS_CANCEL)
+
+    def _notify(self, action):
+        try:
+            ctx = imm32.ImmGetContext(self.hwnd)
+            if not ctx:
+                return
+            try:
+                imm32.ImmNotifyIME(ctx, NI_COMPOSITIONSTR, action, 0)
+            finally:
+                imm32.ImmReleaseContext(self.hwnd, ctx)
+        except Exception:
+            pass
 
     def _insert_result(self, s):
         """확정 글자 삽입 — 일반 타자와 똑같이 실행 취소 기록에 남는다."""

@@ -33,6 +33,36 @@ CURSORS = {
 }
 
 
+class _MONINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+def clamp_to_screen(x, y, w, h, sw, sh):
+    """저장된 창 위치를 '그 창이 있던 모니터' 안으로 보정한다 (듀얼 모니터 대응).
+
+    [v2.12 버그 수정] 예전엔 주 모니터 크기(winfo_screenwidth)로만 잘라서
+    보조 모니터에 둔 타이머·메모가 다시 켤 때마다 주 모니터로 끌려왔다.
+    창 가운데 점이 속한(없으면 가장 가까운) 모니터의 작업 영역 안으로만 맞춘다.
+    Win32 를 못 쓰는 환경이면 예전처럼 주 화면(sw×sh) 기준.
+    """
+    left, top, right, bottom = 0, 0, sw, sh
+    try:
+        pt = wintypes.POINT(int(x + w // 2), int(y + h // 2))
+        u = ctypes.windll.user32
+        hmon = u.MonitorFromPoint(pt, 2)  # MONITOR_DEFAULTTONEAREST
+        mi = _MONINFO()
+        mi.cbSize = ctypes.sizeof(_MONINFO)
+        if hmon and u.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            r = mi.rcWork
+            left, top, right, bottom = r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    x = max(left, min(int(x), right - w))
+    y = max(top, min(int(y), bottom - h))
+    return x, y
+
+
 def force_bottom(win):
     """창을 z-순서 맨 아래로 내린다 (topmost 해제 상태에서만 의미 있음)."""
     try:

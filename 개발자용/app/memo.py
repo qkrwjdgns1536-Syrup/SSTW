@@ -15,14 +15,14 @@
 - 앱을 다시 실행하면 저장된 메모가 그대로 복원됨
 """
 import json
-import re
 import os
+import shutil
 import tkinter as tk
 from tkinter import messagebox
 import uuid
 
 from collapse import CollapseCircle
-from resize import EDGE, Resizer, add_note_strips
+from resize import EDGE, Resizer, add_note_strips, clamp_to_screen
 
 NOTE_BG = "#fdf3a0"        # 포스트잇 노랑
 NOTE_BORDER = "#d9c862"
@@ -100,7 +100,16 @@ class NotesStore:
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 break
+            except FileNotFoundError:
+                continue
             except Exception:
+                # [v2.12] 읽을 수 없는(깨진) 파일은 지우지 말고 옆에 보관한다 —
+                # 예전엔 빈 상태로 시작한 뒤 다음 저장이 덮어써 메모가 영영 사라질 수 있었다
+                try:
+                    import time as _t
+                    shutil.copy2(path, path + ".broken-" + _t.strftime("%Y%m%d-%H%M%S"))
+                except Exception:
+                    pass
                 continue
         self.notes = [n for n in (data or {}).get("notes", [])
                       if isinstance(n, dict) and n.get("id")]
@@ -172,8 +181,8 @@ class StickyNote(tk.Toplevel):
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         w = max(MIN_W, min(int(note.get("w", NOTE_W)), sw))
         h = max(MIN_H, min(int(note.get("h", NOTE_H)), sh))
-        x = max(0, min(int(note.get("x", (sw - w) // 2)), sw - w))
-        y = max(0, min(int(note.get("y", (sh - h) // 2)), sh - h))
+        x, y = clamp_to_screen(int(note.get("x", (sw - w) // 2)),
+                               int(note.get("y", (sh - h) // 2)), w, h, sw, sh)
         self.geometry(f"{w}x{h}+{x}+{y}")
 
         # 상단바 (드래그 이동 · 더블클릭 축소 · 제목 입력 · 버튼들)
@@ -216,7 +225,7 @@ class StickyNote(tk.Toplevel):
                        padx=(8, EDGE + 2), pady=(2, EDGE + 2))
         self.text = tk.Text(self.body, wrap="word", font=FONT, height=3,
                             bg=self.bg, fg=NOTE_TEXT, insertbackground=NOTE_TEXT,
-                            selectbackground=NOTE_SEL, selectforeground=NOTE_TEXT,
+                            selectbackground=_shade(self.bg, 0.88), selectforeground=NOTE_TEXT,
                             relief="flat", bd=0, highlightthickness=0,
                             padx=12, pady=8, undo=True, maxundo=-1)
         self.scrollbar = tk.Scrollbar(self.body, orient="vertical", bd=0,
@@ -247,7 +256,11 @@ class StickyNote(tk.Toplevel):
         # before=self.body 로 본문보다 먼저 배치 — 창이 아무리 짧아도 항상 보인다 (사용자 요청)
         self.check_mode = bool(note.get("check", False))
         self.fmt = tk.Frame(self, bg=self.bg, pady=0, highlightthickness=0, bd=0)
-        self.fmt.pack(side="bottom", fill="x", padx=6, pady=0, before=self.body)
+        # [v2.12 디자인] 아래 가장자리 크기 조절 띠(EDGE)에 서식 바 글자 아랫부분이
+        # 가려 잘려 보였다 — 띠 높이만큼 띄운다. (본문 아래 여백은 서식 바가 대신함)
+        self.fmt.pack(side="bottom", fill="x", padx=(EDGE, EDGE + 2), pady=(0, EDGE),
+                      before=self.body)
+        self.body.pack_configure(pady=(2, 2))
         self._fmt_btn("B", self._toggle_bold)
         self._fmt_btn("A−", lambda: self._bump_size(-1))
         self._fmt_btn("A+", lambda: self._bump_size(1))
@@ -535,11 +548,17 @@ class StickyNote(tk.Toplevel):
         except Exception:
             return "break"
         txt = self._strip_boxes(txt)
-        a, b = self._fmt_range()
-        self.text.delete(a, b)
+        # [v2.12 버그 수정] 예전엔 _fmt_range() 를 써서, 선택 없이 붙여넣으면
+        # 'insert+1c' 까지 지워 커서 뒤 글자 하나가 사라졌다. 선택이 있을 때만 지운다.
+        if self.text.tag_ranges("sel"):
+            a = str(self.text.index("sel.first"))
+            self.text.delete("sel.first", "sel.last")
+        else:
+            a = str(self.text.index("insert"))   # 절대 위치로 고정 (insert 는 움직인다)
+        self.text.edit_separator()
         self.text.insert(a, txt)
+        self.text.see("insert")
         if self.check_mode:
-            m = re.search(r"\n", txt)
             end_idx = self.text.index(f"{a}+{len(txt)}c")
             # 붙여넣은 영역 각 줄에 ☐ 붙이기
             s_ln = int(self.text.index(a).split(".")[0])
@@ -614,8 +633,10 @@ class StickyNote(tk.Toplevel):
         # 체크박스 칸(왼쪽 좁은 영역) 클릭 = 토글, 그 외 = 평소 커서
         if self.check_mode and e.x < 36:
             line = self.text.index(f"@{e.x},{e.y}").split(".")[0]
-            self._toggle_line_check(line)
-            return "break"
+            # 박스가 있는 줄만 토글 — 일반 줄 왼쪽 클릭은 평소처럼 커서 이동
+            if self.text.get(f"{line}.0", f"{line}.2") in ("☐ ", "☑ "):
+                self._toggle_line_check(line)
+                return "break"
         return None
 
     def _on_text_return(self, e):
@@ -734,13 +755,26 @@ class StickyNote(tk.Toplevel):
     def _apply_colors(self):
         """색이 바뀌면 상단바/본문/구분선/손잡이/스크롤바 색을 모두 다시 칠한다.
         (콜라프즈 동그라미 색은 바꾸지 않는다)"""
-        entry_bg = _mix(self.bg, "#ffffff", 0.5)
+        # [v2.12] 제목칸은 처음 만들 때처럼 메모 배경과 같은 색 (예전엔 색을 바꾸면
+        # 흰빛으로 바뀌어 한글 조합 '흰 상자' 처럼 보였다)
+        entry_bg = self.bg
         self.configure(bg=self.bg, highlightbackground=self.border)
         for w in (self.header, self.pin_lbl, self.color_lbl,
                   self.body, self.text, self.grip):
             w.configure(bg=self.bg)
+        self.text.configure(selectbackground=_shade(self.bg, 0.88))
         for w in self._btns:
             w.configure(bg=self.bg)
+        # [v2.12 버그 수정] 하단 서식 바(B·A−·A+·체크박스·글색·형광펜)는 예전에
+        # 다시 칠하지 않아 메모 색을 바꾸면 노란 띠가 남았다
+        self.fmt.configure(bg=self.bg)
+        for w in self.fmt.winfo_children():
+            try:
+                w.configure(bg=self.bg)
+                if isinstance(w, tk.Checkbutton):
+                    w.configure(activebackground=self.bg, selectcolor=self.bg)
+            except tk.TclError:
+                pass
         self.divider.configure(bg=self.border)
         self.title_entry.configure(bg=entry_bg,
                                    highlightbackground=self.border,

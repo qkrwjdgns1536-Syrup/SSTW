@@ -18,7 +18,7 @@ import updater
 import neis
 from collapse import CollapseCircle, CIRCLES
 from memo import NoteManager
-from resize import Resizer, force_bottom, CURSORS, key_down
+from resize import Resizer, force_bottom, CURSORS, key_down, clamp_to_screen
 try:
     from dday import DDayStore, DdayWindow, days_until, dday_text
 except Exception:
@@ -140,7 +140,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.11.5"
+APP_VERSION = "2.12.0"
 
 
 def _as_int(v, d=0):
@@ -248,8 +248,17 @@ def load_config():
         try:
             with open(path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
-            break
+            if isinstance(cfg, dict):
+                break
+        except FileNotFoundError:
+            continue
         except Exception:
+            # [v2.12] 깨진 설정은 지우지 말고 보관 — 예전엔 기본값으로 시작한 뒤
+            # 다음 저장이 덮어써 학교·시간표 설정이 영영 사라질 수 있었다
+            try:
+                shutil.copy2(path, path + ".broken-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+            except Exception:
+                pass
             continue
     if not isinstance(cfg, dict):
         cfg = default_config()
@@ -720,10 +729,8 @@ class Widget:
         self.notes = NoteManager(self.root, os.path.join(CONFIG_DIR, "notes.json"))
         self.dday_store = DDayStore() if DDayStore else None
         self.dday_win = None
-        if self.dday_store is not None and not self.dday_store.items:
-            # 처음 실행 시 방학 D-Day 기본 일정 (2027 겨울방학)
-            self.dday_store.add("겨울방학식", "2027-01-07")
-            self.dday_store.add("겨울방학 시작", "2027-01-08")
+        # [v2.12 버그 수정] 예전엔 D-Day 가 하나도 없으면 매번 '겨울방학' 기본 일정을 넣어,
+        # 사용자가 전부 지워도 다음 실행 때 되살아났다 (README: 첫 설치는 완전 빈 상태)
         self.notes.timer_state = lambda: self._circle is not None
         self.notes.show_timer = self.restore
         self.notes.restore()
@@ -741,7 +748,7 @@ class Widget:
                                     font=("Segoe UI", 11), activefill=self.scheme["fg"])
         self.canvas.tag_bind(t, "<Button-1>", lambda e, c=cmd: c())
         self.canvas.tag_bind(t, "<Enter>", lambda e, i=t: self.canvas.itemconfig(i, fill=self.scheme["fg"]))
-        self.canvas.tag_bind(t, "<Leave>", lambda e, i=t: self.canvas.itemconfig(i, fill=self.scheme["muted"]))
+        self.canvas.tag_bind(t, "<Leave>", lambda e, i=t: self.canvas.itemconfig(i, fill=self._muted_now()))
         self.buttons[key] = t
 
     def _bbtn(self, key, label, cmd):
@@ -750,8 +757,25 @@ class Widget:
                                     font=("Segoe UI", 9), activefill=self.scheme["fg"])
         self.canvas.tag_bind(t, "<Button-1>", lambda e, c=cmd: c())
         self.canvas.tag_bind(t, "<Enter>", lambda e, i=t: self.canvas.itemconfig(i, fill=self.scheme["fg"]))
-        self.canvas.tag_bind(t, "<Leave>", lambda e, i=t: self.canvas.itemconfig(i, fill=self.scheme["muted"]))
+        self.canvas.tag_bind(t, "<Leave>", lambda e, i=t: self.canvas.itemconfig(i, fill=self._muted_now()))
         self.bbuttons[key] = t
+
+    def _muted_now(self):
+        """지금 배경(평소/경고/긴급)에서 읽히는 보조 글자색."""
+        mode = getattr(self, "_chrome_mode", "normal")
+        c = self.scheme
+        return {"warn": c["text_warn"], "urgent": c["text_urgent"]}.get(mode, c["muted"])
+
+    def _apply_chrome(self, mode):
+        """[v2.12 디자인] 경고(노랑)·긴급(빨강) 배경에서도 상단 줄·버튼 글자가 보이게 색을 맞춘다.
+        예전엔 항상 '보조색'이라 밝은 색 조합에서 경고 배경 위 글자가 거의 사라졌다.
+        (하단 버튼바는 색 조합을 바꿔도 예전 색이 남던 문제도 함께 해결)"""
+        self._chrome_mode = mode
+        c = self.scheme
+        muted = self._muted_now()
+        for t in [self.title] + list(self.buttons.values()) + list(self.bbuttons.values()):
+            self.canvas.itemconfig(t, fill=muted, activefill=c["fg"] if mode == "normal" else c["fg_alert"])
+        self.canvas.itemconfig(self.state_text, fill=c["fg"] if mode == "normal" else c["fg_alert"])
 
     # -- 포인터(이동/크기 조절/고정) -------------------------------------
     def _zone_at(self, x, y):
@@ -815,14 +839,7 @@ class Widget:
                                       outline=self.scheme["track"], width=1)
         self.canvas.tag_lower(self.rect)   # 배경은 항상 맨 아래로 (다시 그려도 글씨를 덮지 않게)
         self.canvas.coords(self.pin_btn, 22, 24)   # 메모처럼 왼쪽 위
-        max_px = max(40, w - 154)   # 핀은 왼쪽 위 — 오른쪽은 ○⛶✕ 만
-        t = "⏰ SSTW"
-        f = tkfont.Font(family="Segoe UI", size=10, weight="bold")
-        if f.measure(t) > max_px:
-            while t and f.measure(t + "…") > max_px:
-                t = t[:-1]
-            t += "…"
-        self.canvas.itemconfig(self.title, text=t)
+        self._last_hdr = None        # 상단 줄(날짜 · D-Day)은 _render 가 폭에 맞춰 다시 쓴다
         self.canvas.coords(self.title, 44, 24)
         self.canvas.coords(self.state_text, 20, 52)
         self.big_font.configure(size=max(26, min(100, int(h * 0.27))))
@@ -851,8 +868,7 @@ class Widget:
             x, y = int(pos[0]), int(pos[1])
         else:
             x, y = sw - self.w - 40, 80
-        x = max(0, min(x, sw - self.w))
-        y = max(0, min(y, sh - self.h))
+        x, y = clamp_to_screen(x, y, self.w, self.h, sw, sh)   # 듀얼 모니터 위치 유지
         self.root.geometry(f"{self.w}x{self.h}+{x}+{y}")
 
     # -- 우클릭 메뉴 -------------------------------------------------------
@@ -1241,6 +1257,7 @@ class Widget:
             self._last_bg = bg
             self._cur_bg = bg
             self.canvas.itemconfig(self.rect, fill=bg)
+            self._apply_chrome("urgent" if urgent else ("warn" if warn else "normal"))
 
         # 알림음 (상태 전환 시 1회)
         if (warn or urgent) and not self._last_warn and self.cfg.get("sound"):
@@ -1266,7 +1283,10 @@ class Widget:
             m = re.search(r"(\d+)\s*교시", ttl)
             if m and int(m.group(1)) in subjects:
                 ttl = f"{ttl} {subjects[int(m.group(1))]}"
-            state_str, state_font = f"{fmt_date(now)} · {ttl}", ("Segoe UI", 13, "bold")
+            # [v2.12 디자인] 예전엔 "2026년 12월 4일 (금) · 지금 · 3교시" 를 한 줄에 넣어
+            # 기본 크기에서 정작 중요한 '3교시'가 말줄임(…)으로 잘렸다.
+            # 날짜는 상단 줄(작게)로 옮기고 이 줄에는 지금 할 일만 크게 보여준다.
+            state_str, state_font = ttl, ("Segoe UI", 13, "bold")
             cd = st["countdown"]
             full = fmt_countdown(cd)
             short = f"{cd // 3600}:{(cd % 3600) // 60:02d}" if cd >= 3600 else full
@@ -1284,6 +1304,17 @@ class Widget:
                 short = f"{now.hour:02d}:{now.minute:02d}"
             big_str = full if self._fits_big(full, big_pre) else short
             big_fill = c["accent"]
+        hdr = self._header_text(now, st["countdown"] is not None)
+        if hdr != getattr(self, "_last_hdr", None):
+            self._last_hdr = hdr
+            f = tkfont.Font(family="Segoe UI", size=10, weight="bold")
+            max_px = max(40, self.w - 154)   # 핀은 왼쪽 위 — 오른쪽은 ○⛶✕ 만
+            t = hdr
+            if f.measure(t) > max_px:
+                while t and f.measure(t + "…") > max_px:
+                    t = t[:-1]
+                t += "…"
+            self.canvas.itemconfig(self.title, text=t)
         if (state_str, state_font) != self._last_state:
             self._last_state = (state_str, state_font)
             # 폭이 좁으면 말줄임표로 줄인다
@@ -1328,8 +1359,23 @@ class Widget:
 
         # 전력 절약: 평소 1초마다 갱신, 동그라미로 접혀 있으면 4초마다
     def tick(self):
-        """1초 주기(축소 동그라미 4초) — 렌더 후 다음 틱을 예약한다."""
-        self._render()
+        """1초 주기(축소 동그라미 4초) — 렌더 후 다음 틱을 예약한다.
+
+        [v2.12 버그 수정] 예전엔 _render() 에서 예외가 한 번이라도 나면 다음 틱 예약까지
+        건너뛰어 타이머가 그 자리에서 영원히 멈췄다. 이제 무슨 일이 있어도 다음 틱을 예약한다.
+        또 '다음 초가 바뀌는 순간' 에 맞춰 예약해 초가 가끔 2칸씩 건너뛰던 현상을 없앴다."""
+        try:
+            self._render()
+        except Exception:
+            try:
+                import traceback
+                f = getattr(_install_crash_log, "file", None)
+                if f is not None:
+                    f.write("[render]\n")
+                    traceback.print_exc(file=f)
+            except Exception:
+                pass
+            self._line_cache = self._last_state = self._last_big = None   # 다음 틱에 전부 다시 그림
         # 무음 변경 감지 — 1시간 1회 조용히 재조회 (전력 영향 없음)
         try:
             if (self.cfg.get("neis") or {}).get("teacher") and \
@@ -1338,7 +1384,38 @@ class Widget:
                 self._neis_refresh(force=True)
         except Exception:
             pass
-        self.root.after(4000 if getattr(self, "_circle", None) is not None else 1000, self.tick)
+        if getattr(self, "_circle", None) is not None:
+            delay = 4000
+        else:
+            delay = 1000 - datetime.now().microsecond // 1000 + 15   # 다음 초 경계 직후
+        self.root.after(delay, self.tick)
+
+    def _nearest_dday(self, today):
+        """가장 가까운(오늘 포함, 지나지 않은) D-Day → (제목, 남은 일수) 또는 None.
+        [v2.12] README 의 '위젯 상단 D-Day 칩(📅D-40)' 이 코드에서 빠져 있던 것을 복구."""
+        store = getattr(self, "dday_store", None)
+        if store is None:
+            return None
+        best = None
+        for it in list(getattr(store, "items", []) or []):
+            try:
+                n = days_until(str(it.get("date", "")), today)
+            except Exception:
+                continue
+            if n >= 0 and (best is None or n < best[1]):
+                best = (str(it.get("title") or "").strip(), n)
+        return best
+
+    def _header_text(self, now, counting):
+        """상단 줄: 수업 중이면 '12월 4일 (금)', 아니면 'SSTW' + 가장 가까운 D-Day."""
+        base = (f"{now.month}월 {now.day}일({DAYS_KR[now.weekday()]})"
+                if counting else "⏰ SSTW")
+        dd = self._nearest_dday(now.date())
+        if dd:
+            # 'D-34' 를 제목보다 앞에 — 폭이 좁아 잘려도 남은 일수는 보이게
+            title, n = dd
+            base += f" · {dday_text(n)}" + (f" {title}" if title else "")
+        return base
 
     def _place_big(self, pre, fill):
         """큰 글씨와 오전/오후 접두어(작은 글씨)를 가운데 정렬로 배치한다."""
@@ -2443,12 +2520,15 @@ class SettingsWindow(tk.Toplevel):
             except RuntimeError:
                 pass
 
+        # [v2.12] Tk 값은 화면 스레드에서 미리 읽는다 (스레드에서 Tk 직접 호출 금지)
+        sel = self._picked_school()        # 학교코드/목록 선택 최우선 (오래된 학교 참조 버그 수정)
+        school_typed = self.school_var.get().strip()
+
         def _work():
             try:
                 import comci
                 n = dict(self.widget.cfg.get("neis") or {})
-                sel = self._picked_school()        # 학교코드/목록 선택 최우선 (오래된 학교 참조 버그 수정)
-                school = self.school_var.get().strip() or n.get("name")
+                school = school_typed or n.get("name")
                 if not (school or sel):
                     _ui(lambda: self.comci_status.config(
                         text="먼저 학교를 검색해 주세요", fg="#b03a3a"))
@@ -2636,6 +2716,9 @@ class SettingsWindow(tk.Toplevel):
             except RuntimeError:
                 pass   # 메인루프 미가동(테스트 등) — 조용히 무시
 
+        # [v2.12] Tk 값은 화면 스레드에서 미리 읽는다 (스레드에서 Tk 직접 호출 금지 원칙)
+        key = self.neiskey_var.get().strip()
+
         def _work():
             vals = None
             try:
@@ -2644,7 +2727,6 @@ class SettingsWindow(tk.Toplevel):
                     _ui(lambda: self.key_status.config(
                         text="학교를 먼저 검색해 저장해 주세요", fg="#b03a3a"))
                     return
-                key = self.neiskey_var.get().strip()
                 cls = neis.fetch_classes(dict(n, key=key))
                 vals = [f"{g}-{c}" for g, c in cls]
             except Exception:
@@ -2674,16 +2756,17 @@ class SettingsWindow(tk.Toplevel):
 
     def _load_class_subjects(self):
         """선택한 학급의 시간표에서 과목 목록을 뽑아 채운다 (없으면 직접 입력)."""
+        gc = self._mine_class.get().split("-")     # 화면 스레드에서 미리 읽기
+        if len(gc) != 2:
+            return
+
         def _work():
             try:
                 n = dict(self.widget.cfg.get("neis") or {})
-                gc = self._mine_class.get().split("-")
-                if len(gc) != 2:
-                    return
                 n["grade"], n["cls"] = gc[0], gc[1]
                 week = neis.get_week(n, datetime.now().strftime("%Y%m%d"), force=True)
                 subs = sorted({s for d in week.values() for s in d.values()})
-                self.after_idle(lambda: self._mine_subj.config(values=subs))
+                _post_ui(self, lambda: self._mine_subj.config(values=subs))
             except Exception:
                 pass
         threading.Thread(target=_work, daemon=True).start()
@@ -2753,19 +2836,56 @@ class SettingsWindow(tk.Toplevel):
         else:
             for k in ("org", "code", "kind"):
                 n[k] = (self.widget.cfg.get("neis") or {}).get(k, "")
-        ok, msg = neis.test_connection(n)
-        (messagebox.showinfo if ok else messagebox.showerror)(
-            "연결 확인", msg, parent=self)
+        # [v2.12] 네트워크는 백그라운드에서 — 예전엔 화면 스레드에서 기다려
+        # 학교망처럼 응답이 없으면 앱 전체가 '응답 없음'으로 멈췄다 (강제종료의 원인)
+        if getattr(self, "_conn_busy", False):
+            return
+        self._conn_busy = True
+
+        def _work():
+            try:
+                ok, msg = neis.test_connection(n)
+            except Exception:
+                ok, msg = False, "네트워크 오류 — 학교 네트워크라면 인터넷 연결을 확인해 주세요"
+
+            def _done():
+                self._conn_busy = False
+                try:
+                    if self.winfo_exists():
+                        (messagebox.showinfo if ok else messagebox.showerror)(
+                            "연결 확인", msg, parent=self)
+                except Exception:
+                    pass
+            _post_ui(self, _done)
+        threading.Thread(target=_work, daemon=True).start()
 
     def _search_school(self):
         """NEIS 학교 검색 → 결과를 콤보박스로."""
         name = self.school_var.get().strip()
-        if not name:
+        if not name or getattr(self, "_search_busy", False):
             return
-        try:
-            hits = neis.school_search(name)
-        except Exception as ex:
-            messagebox.showerror("검색 실패", f"학교 검색이 실패했어요\n{ex}", parent=self)
+        # [v2.12] 검색도 백그라운드 — 화면 멈춤(응답 없음) 방지
+        self._search_busy = True
+
+        def _work():
+            try:
+                hits, err = neis.school_search(name), None
+            except Exception as ex:
+                hits, err = None, ex
+
+            def _done():
+                self._search_busy = False
+                try:
+                    if self.winfo_exists():
+                        self._search_school_done(hits, err)
+                except Exception:
+                    pass
+            _post_ui(self, _done)
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _search_school_done(self, hits, err):
+        if err is not None:
+            messagebox.showerror("검색 실패", f"학교 검색이 실패했어요\n{err}", parent=self)
             return
         if not hits:
             messagebox.showinfo("검색 결과", "해당 이름의 학교가 없어요", parent=self)
@@ -3085,16 +3205,84 @@ class SettingsWindow(tk.Toplevel):
 # 메인
 # ---------------------------------------------------------------------------
 
+def _wait_mutex_release(k32, ms):
+    """이전 인스턴스가 뮤텍스를 놓을(프로세스가 끝날) 때까지 최대 ms 기다린다.
+    뮤텍스는 소유자 없이 만들어지므로 '존재 여부'로 판정한다 — 우리 핸들을 닫고
+    다시 만들어 보아 ERROR_ALREADY_EXISTS 가 사라지면 이전 프로세스가 끝난 것."""
+    import time as _t
+    try:
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        h = _single_instance.handle
+        deadline = _t.time() + ms / 1000.0
+        while _t.time() < deadline:
+            if h:
+                k32.CloseHandle(h)
+            _t.sleep(0.25)
+            h = k32.CreateMutexW(None, False, _MUTEX_NAME)
+            if ctypes.get_last_error() != 183:
+                break
+        _single_instance.handle = h     # 프로세스 수명 동안 열어 둔다
+    except Exception:
+        pass
+
+
+_MUTEX_NAME = "ScheduleTimerWidget_Singleton_Mutex_v1"
+
+
+def _post_ui(widget, fn):
+    """백그라운드 스레드 → 화면 스레드로 작업 넘기기 (실패해도 앱이 죽지 않게)."""
+    try:
+        widget.after(0, fn)
+    except Exception:
+        pass
+
+
+def _install_crash_log():
+    """[v2.12] 원인 모를 강제종료를 다음엔 알아낼 수 있도록 기록을 남긴다 (용량·전력 영향 없음).
+    - faulthandler: 네이티브 크래시(접근 위반 등) 순간의 파이썬 호출 위치
+    - 처리 안 된 예외(메인·스레드·Tk 콜백)
+    → %APPDATA%\\SSTW\\crash.log (64KB 넘으면 새로 시작)"""
+    try:
+        import faulthandler
+        import traceback
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        path = os.path.join(CONFIG_DIR, "crash.log")
+        try:
+            if os.path.getsize(path) > 64 * 1024:
+                os.remove(path)
+        except OSError:
+            pass
+        f = open(path, "a", encoding="utf-8", buffering=1)
+        f.write("\n=== start v%s %s ===\n" % (APP_VERSION, datetime.now().isoformat(timespec="seconds")))
+        faulthandler.enable(file=f, all_threads=True)
+
+        def _log(kind, et, ev, tb):
+            try:
+                f.write("[%s] %s\n" % (kind, datetime.now().isoformat(timespec="seconds")))
+                traceback.print_exception(et, ev, tb, file=f)
+            except Exception:
+                pass
+        sys.excepthook = lambda et, ev, tb: _log("main", et, ev, tb)
+        threading.excepthook = lambda a: _log("thread", a.exc_type, a.exc_value, a.exc_traceback)
+        tk.Tk.report_callback_exception = lambda self, et, ev, tb: _log("tk", et, ev, tb)
+        _install_crash_log.file = f
+    except Exception:
+        pass
+
+
 def _single_instance():
     """이미 실행 중이면 기존 창을 앞으로 보내고 지금 인스턴스를 끝낸다 (중복 방지).
     ※ ctypes 기본 loader 는 GetLastError 가 깨질 수 있어 use_last_error 로 확실히 잡는다
     (2026-11-29: 싱글턴 실패로 2개 동시 실행 → 구 cfg 인스턴스가 알림 반복 버그)."""
     try:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateMutexW(None, False, "ScheduleTimerWidget_Singleton_Mutex_v1")
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
+        _single_instance.handle = k32.CreateMutexW(None, False, _MUTEX_NAME)
         if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
             u32 = ctypes.windll.user32
-            hwnd = u32.FindWindowW(None, APP_NAME)
+            hwnd = u32.FindWindowW("TkTopLevel", APP_NAME)   # 탐색기의 'SSTW' 폴더 창 오인 방지
             # 기존 인스턴스가 죽어 멈춰 있으면(hung) 앞으로 띄우지 말고 새 인스턴스로 진행 —
             # 학교에서 강제종료된 뒤 앱이 다시 안 켜지던 문제의 원인 (사용자 제보)
             hung = bool(hwnd) and bool(u32.IsHungAppWindow(hwnd))
@@ -3102,15 +3290,22 @@ def _single_instance():
                 u32.ShowWindow(hwnd, 9)        # SW_RESTORE (최소화였으면 복원)
                 u32.SetForegroundWindow(hwnd)
                 sys.exit(0)
-            if not hwnd and not hung:
-                sys.exit(0)
+            if not hwnd:
+                # [v2.12] 창은 없는데 뮤텍스만 남은 경우 = 이전 프로세스가 종료되는 중이거나
+                # 창 없이 멈춘 상태. 예전엔 여기서 그냥 끝나 '다시 켜지지 않는' 증상이 됐다.
+                # 최대 5초 기다려 이전 프로세스가 놓아주면 정상 시작, 그래도 남아 있으면
+                # 화면에 아무것도 없는 상태이므로 새로 시작한다 (사용자가 앱을 못 쓰는 것보다 낫다).
+                _wait_mutex_release(k32, 5000)
+        if _single_instance.handle:
+            return    # 뮤텍스 판정이 끝났다 — 아래 보강 검사는 하지 않는다
+            # (예전엔 아래 보강 검사가 멈춘(hung) 창을 다시 찾아 종료해 hung 가드가 무력화됐다)
     except SystemExit:
         raise
     except Exception:
         pass
-    # 보강: 뮤텍스 검사가 실패해도 같은 이름의 창이 이미 있으면 중복 실행 금지
+    # 보강: 뮤텍스 검사 자체가 실패한 경우에만 — 같은 이름의 창이 있으면 중복 실행 금지
     try:
-        hwnd = ctypes.windll.user32.FindWindowW(None, APP_NAME)
+        hwnd = ctypes.windll.user32.FindWindowW("TkTopLevel", APP_NAME)
         if hwnd:
             ctypes.windll.user32.ShowWindow(hwnd, 9)
             ctypes.windll.user32.SetForegroundWindow(hwnd)
@@ -3122,6 +3317,7 @@ def _single_instance():
 
 
 def main():
+    _install_crash_log()
     _single_instance()
     migrate_config_dir()
     cfg = load_config()
