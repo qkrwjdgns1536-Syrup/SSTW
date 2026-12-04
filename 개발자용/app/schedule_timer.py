@@ -1956,7 +1956,10 @@ class SettingsWindow(tk.Toplevel):
         # 편집 중인 요일별 시간표 그룹 (저장 전까지는 사본만 다룸)
         self.groups = json.loads(json.dumps(self.widget.cfg.get("groups", [])))
         if not self.groups:
-            self.groups = default_groups()
+            # [v2.12.5 버그 수정] 첫 설치는 그룹이 0개 → '시간표 만들기'·이름 바꾸기 등이
+            # groups[0] 에서 IndexError (crash.log 실측: generate line 2307).
+            # 일정이 빈 그룹 하나(월~금)로 시작한다 — 내용은 여전히 공백.
+            self.groups = [{"name": "기본 시간표", "days": [0, 1, 2, 3, 4], "blocks": []}]
         self.group_idx = 0
 
         nb = ttk.Notebook(self)
@@ -2304,6 +2307,9 @@ class SettingsWindow(tk.Toplevel):
             if i < count:
                 t += brk
 
+        if not self.groups:
+            self.groups = [{"name": "기본 시간표", "days": [0, 1, 2, 3, 4], "blocks": []}]
+            self.group_idx = 0
         self.groups[self.group_idx]["blocks"] = blocks
         self._rebuild_rows()
         messagebox.showinfo("완료", f"{count}교시 시간표를 만들었어요. '저장'을 눌러 적용하세요.", parent=self)
