@@ -1,4 +1,4 @@
-# SSTW v2.12 회귀 테스트 (Linux + Xvfb, Win32 는 winstub 로 흉내)
+# SSTW v2.12.x 회귀 테스트 (Linux + Xvfb, Win32 는 winstub 로 흉내)
 # 실행: xvfb-run -a python3 개발자용/tests/test_v212.py   (Windows 실기 검증은 별도)
 # 수정 전 v2.11.5 코드에 돌리면 16개가 실패한다 — 각 버그를 실제로 잡아내는 테스트
 import os
@@ -81,6 +81,64 @@ check("포커스 이동 시 조합 글자 유지 '안녕'", txt.get("1.0", "end-
 check("확정 후 밑줄 태그 없음", not txt.tag_ranges(ime_fix.COMP_TAG))
 txt.edit_undo()
 check("확정 글자는 실행 취소 기록에 남음", txt.get("1.0", "end-1c") in ("안", ""), txt.get("1.0", "end-1c"))
+
+# ---- [v2.12.1] 실제 경로: WM_IME_* 는 글자 칸이 아니라 Toplevel 창으로 온다 ----
+top = tk.Toplevel(root)
+top_txt = tk.Text(top)
+top_txt.pack()
+plain = tk.Entry(top)          # 조합기 없는 일반 입력칸
+plain.pack()
+ime_fix.install(top_txt)
+top.update()
+thw = int(top.winfo_id())
+check("Toplevel 창(실제 포커스 창)에 훅 설치", thw in ime_fix._HOOKS, list(ime_fix._HOOKS))
+check("글자 칸 자체 창에는 설치하지 않음 (Tk 는 그 창에 포커스를 주지 않음)",
+      int(top_txt.winfo_id()) not in ime_fix._HOOKS)
+hook = ime_fix._HOOKS[thw]
+passed2 = []
+ime_fix._DefSubclassProc = lambda h, m, w, l: passed2.append(m) or 0
+top_txt.focus_force()
+top.update()
+comp2 = top_txt._ime_composer
+for res, cs in (("", "ㅎ"), ("", "하"), ("", "한")):
+    comp2._read = lambda k, res=res, cs=cs: res if k == ime_fix.GCS_RESULTSTR else cs
+    if cs == "ㅎ":
+        hook._proc(thw, ime_fix.WM_IME_STARTCOMPOSITION, 0, 0, 0, 0)
+    hook._proc(thw, ime_fix.WM_IME_COMPOSITION, 0, ime_fix.GCS_COMPSTR, 0, 0)
+check("Toplevel 로 온 조합 글자가 글자 칸 안에 인라인으로", top_txt.get("1.0", "end-1c") == "한"
+      and top_txt.tag_ranges(ime_fix.COMP_TAG), top_txt.get("1.0", "end-1c"))
+comp2._read = lambda k: "한" if k == ime_fix.GCS_RESULTSTR else ""
+hook._proc(thw, ime_fix.WM_IME_COMPOSITION, 0, ime_fix.GCS_RESULTSTR, 0, 0)
+hook._proc(thw, ime_fix.WM_IME_ENDCOMPOSITION, 0, 0, 0, 0)
+check("Toplevel 경로로 확정 '한'", top_txt.get("1.0", "end-1c") == "한", top_txt.get("1.0", "end-1c"))
+check("조합 메시지가 기본 처리로 안 넘어감 (흰 조합창 차단)", not any(m in ime_fix._IME_MSGS for m in passed2), passed2)
+
+# 글자 중간 삽입: '대한민국' → '대한' 과 '민국' 사이에 '한' (사용자 제보 재현)
+top_txt.delete("1.0", "end")
+top_txt.insert("1.0", "대한민국")
+top_txt.mark_set("insert", "1.2")
+hook._proc(thw, ime_fix.WM_IME_STARTCOMPOSITION, 0, 0, 0, 0)
+for cs in ("ㅎ", "하", "한"):
+    comp2._read = lambda k, cs=cs: cs if k == ime_fix.GCS_COMPSTR else ""
+    hook._proc(thw, ime_fix.WM_IME_COMPOSITION, 0, ime_fix.GCS_COMPSTR, 0, 0)
+mid = top_txt.get("1.0", "end-1c")
+comp2._read = lambda k: "한" if k == ime_fix.GCS_RESULTSTR else ""
+hook._proc(thw, ime_fix.WM_IME_COMPOSITION, 0, ime_fix.GCS_RESULTSTR, 0, 0)
+hook._proc(thw, ime_fix.WM_IME_ENDCOMPOSITION, 0, 0, 0, 0)
+check("중간 삽입 조합 중에도 '민' 이 가려지지 않고 '대한한민국'", mid == "대한한민국", mid)
+check("중간 삽입 확정 '대한한민국'", top_txt.get("1.0", "end-1c") == "대한한민국", top_txt.get("1.0", "end-1c"))
+
+# 조합기 없는 일반 칸에 포커스 → 예전처럼 Tk 기본 처리 (설정창 일반 칸 보호)
+passed2.clear()
+plain.focus_force()
+top.update()
+hook._proc(thw, ime_fix.WM_IME_STARTCOMPOSITION, 0, 0, 0, 0)
+hook._proc(thw, ime_fix.WM_IME_COMPOSITION, 0, ime_fix.GCS_COMPSTR, 0, 0)
+check("조합기 없는 칸은 기본 처리로 넘김", ime_fix.WM_IME_COMPOSITION in passed2, passed2)
+hook._proc(thw, ime_fix.WM_IME_ENDCOMPOSITION, 0, 0, 0, 0)
+top_txt.destroy()
+top.update()
+check("글자 칸이 사라지면 훅 해제", thw not in ime_fix._HOOKS, list(ime_fix._HOOKS))
 
 # Entry
 ent = tk.Entry(root)

@@ -1,5 +1,18 @@
 # -*- coding: utf-8 -*-
-"""한글 IME 인라인 조합 — v2.12 (흰 조합창 근본 해결: 조합 메시지를 기본 처리로 넘기지 않음).
+"""한글 IME 인라인 조합 — v2.12.1 (흰 조합창 진짜 근본 해결: '메시지를 받는 창'에 설치).
+
+[v2.12.1 진짜 근본 원인 — 이전 모든 버전이 실패한 이유]
+Tk 는 Windows 키보드 포커스를 '글자 칸(Text/Entry)'에 주지 않는다.
+  generic/tkFocus.c : TkpChangeFocus_(wrapperPtr)  → SetFocus(바깥 래퍼 창)
+  win/tkWinWm.c WmProc : WM_SETFOCUS → SetFocus(child) = Toplevel 자신의 창
+→ 한글 조합 메시지(WM_IME_*)는 항상 'Toplevel 창'으로 가고, 글자 칸 창에는 오지 않는다.
+예전 코드는 글자 칸(winfo_id)에 서브클래스를 걸었기 때문에 **메시지를 한 번도 받지 못했다.**
+그래서 안의 처리 로직을 아무리 고쳐도 효과가 없었고, Tk 기본 처리(DefWindowProc →
+IME 의 흰 조합창, 위치는 Tk_SetCaretPos 가 커서 옆으로)가 그대로 보였다.
+→ 이제 Toplevel 창(+ 래퍼 창)에 설치하고, 메시지가 오면 Tk 포커스를 가진 글자 칸의
+  조합기로 전달한다. 조합기가 없는 칸(설정창 일반 입력칸 등)은 예전 그대로 동작.
+
+(이하 v2.12 기록)
 
 [v2.12 근본 원인] Tk 8.6 TkWinChildProc 는 GCS_RESULTSTR 가 없는 WM_IME_COMPOSITION 을
 DefWindowProcW 로 넘기고, 그러면 IME 가 자체 흰 조합창을 그린다. 예전 코드는 확정 글자가
@@ -126,6 +139,78 @@ def _dlog(tag, hwnd=0, extra=""):
 
 _next_id = [1]
 _LIVE = []     # 살아 있는 조합기 — 콜백 객체가 GC 되어 크래시하는 일 방지
+_HOOKS = {}    # HWND → _WindowHook (Toplevel 창·래퍼 창마다 하나)
+_IME_MSGS = (WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION)
+
+
+class _WindowHook:
+    """Toplevel(또는 그 래퍼) 창 하나에 거는 서브클래스.
+    WM_IME_* 가 오면 지금 Tk 포커스를 가진 글자 칸의 조합기로 넘긴다."""
+
+    def __init__(self, hwnd, toplevel):
+        self.hwnd = hwnd
+        self.toplevel = toplevel
+        self.composers = {}       # 위젯 경로 → ImeComposer
+        self.active = None        # 조합 중인 조합기 (START~END 동안 고정)
+        self._cb = SUBCLASSPROC(self._proc)
+        self._sid = _next_id[0]
+        _next_id[0] += 1
+        self.ok = bool(_SetWindowSubclass(hwnd, self._cb, self._sid, 0))
+        _dlog("hook", hwnd, "ok" if self.ok else "fail")
+
+    def remove(self):
+        try:
+            _RemoveWindowSubclass(self.hwnd, self._cb, self._sid)
+        except Exception:
+            pass
+        _HOOKS.pop(self.hwnd, None)
+
+    def focused(self):
+        """Tk 포커스를 가진 위젯의 조합기 (없으면 None)."""
+        try:
+            path = str(self.toplevel.tk.call("focus"))
+        except Exception:
+            return None
+        comp = self.composers.get(path)
+        if comp is not None and comp._alive():
+            return comp
+        return None
+
+    def _proc(self, hwnd, msg, wp, lp, uid, ref):
+        try:
+            if msg == WM_IME_SETCONTEXT:
+                if self.focused() is not None:
+                    # 조합창·안내창 표시 비트를 끈다 (후보창은 남김) — 보조 안전장치
+                    lp = int(lp) & ~(ISC_SHOWUICOMPOSITIONWINDOW | ISC_SHOWUIGUIDELINE)
+            elif msg in _IME_MSGS:
+                comp = self.active if msg != WM_IME_STARTCOMPOSITION else None
+                if comp is None or not comp._alive():
+                    comp = self.focused()
+                if comp is not None:
+                    self.active = comp if msg != WM_IME_ENDCOMPOSITION else None
+                    comp._proc(hwnd, msg, wp, lp, uid, ref, _direct=True)
+                    return 0      # 기본 처리(→ IME 흰 조합창)로 절대 넘기지 않는다
+        except Exception as ex:
+            _dlog("hook-error", hwnd, repr(ex))
+            if msg in _IME_MSGS and self.active is not None:
+                return 0
+        return _DefSubclassProc(hwnd, msg, wp, lp)
+
+
+def _hook_for(hwnd, toplevel):
+    if not hwnd:
+        return None
+    h = _HOOKS.get(hwnd)
+    if h is None:
+        try:
+            h = _WindowHook(hwnd, toplevel)
+        except Exception:
+            _dlog("hook-exception", hwnd)
+            return None
+        if not h.ok:
+            return None
+        _HOOKS[hwnd] = h
+    return h
 
 
 class ImeComposer:
@@ -136,10 +221,14 @@ class ImeComposer:
         self.is_text = isinstance(widget, tk.Text)
         self._comp_len = 0          # 지금 위젯 안에 들어 있는 조합 글자 수
         self._comp_start = 0        # Entry: 조합 시작 인덱스
-        self._cb = None
-        self._sid = 0
+        self._hooks = []
         try:
-            self.hwnd = int(widget.winfo_id())
+            self.top = widget.winfo_toplevel()
+        except Exception:
+            self.top = None
+        try:
+            # IME 문맥을 읽고 쓸 창 = 실제로 포커스를 받는 Toplevel 창
+            self.hwnd = int(self.top.winfo_id()) if self.top is not None else 0
         except Exception:
             self.hwnd = 0
         if self.is_text:
@@ -150,8 +239,9 @@ class ImeComposer:
         self._install()
         try:
             widget.bind("<Destroy>", self._on_destroy, add="+")
+            # 래퍼 창은 화면에 처음 뜰 때 만들어진다 — 포커스를 받을 때 확인해 설치
+            widget.bind("<FocusIn>", lambda e: self._install(), add="+")
             # [v2.12] 포커스가 떠날 때 조합 중 글자를 '지우지' 않고 확정한다.
-            # 예전엔 _remove_comp 라서 "안녕" 입력 중 제목칸을 누르면 "녕"이 사라졌다.
             widget.bind("<FocusOut>", lambda e: self.commit_comp(), add="+")
         except Exception:
             pass
@@ -159,50 +249,56 @@ class ImeComposer:
         _LIVE.append(self)
 
     # -- 설치 / 해제 -------------------------------------------------------
-    def _install(self):
-        if not self.hwnd:
-            return
+    def _target_hwnds(self):
+        out = []
+        if self.top is None:
+            return out
         try:
-            self._cb = SUBCLASSPROC(self._proc)
-            self._sid = _next_id[0]
-            _next_id[0] += 1
-            if not _SetWindowSubclass(self.hwnd, self._cb, self._sid, 0):
-                self._cb = None
-            _dlog("install", self.hwnd, "ok" if self._cb else "fail")
+            out.append(int(self.top.winfo_id()))          # Toplevel 창 (실제 포커스)
         except Exception:
-            _dlog("install-fail", self.hwnd)
-            self._cb = None
+            pass
+        try:
+            fr = int(self.top.wm_frame(), 16)              # 바깥 래퍼 창 (보험)
+            if fr and fr not in out:
+                out.append(fr)
+        except Exception:
+            pass
+        return out
 
-    def _on_destroy(self, _e=None):
-        if self._cb is not None and self.hwnd:
-            try:
-                _RemoveWindowSubclass(self.hwnd, self._cb, self._sid)
-            except Exception:
-                pass
+    def _install(self):
+        path = str(self.widget)
+        for hwnd in self._target_hwnds():
+            h = _hook_for(hwnd, self.top)
+            if h is not None:
+                h.composers[path] = self
+                if h not in self._hooks:
+                    self._hooks.append(h)
+
+    def _on_destroy(self, e=None):
+        if e is not None and getattr(e, "widget", self.widget) is not self.widget:
+            return
+        path = str(self.widget)
+        for h in list(self._hooks):
+            if h.composers.get(path) is self:
+                del h.composers[path]
+            if h.active is self:
+                h.active = None
+            if not h.composers:
+                h.remove()
+        self._hooks = []
         if self in _LIVE:
             _LIVE.remove(self)
 
-    # -- 창 프로시저 -------------------------------------------------------
-    def _proc(self, hwnd, msg, wp, lp, uid, ref):
-        """[v2.12 근본 수정] 조합 3종 메시지는 Tk/DefWindowProc 에 절대 넘기지 않는다.
+    # -- 창 프로시저 (훅이 포커스 위젯에 맞춰 호출) -------------------------
+    def _proc(self, hwnd, msg, wp, lp, uid=0, ref=0, _direct=False):
+        """WM_IME_* 처리 — START/COMPOSITION/END 는 항상 0 (기본 처리로 넘기지 않음).
 
-        흰 상자의 정체 (Tk 8.6 win/tkWinX.c 원본으로 확인):
-          TkWinChildProc 의 WM_IME_COMPOSITION 처리는
-              if (HandleIMEComposition(...) == 0) DefWindowProcW(...)
-          이고 HandleIMEComposition 은 GCS_RESULTSTR 가 없으면 0 을 돌려준다.
-          즉 '조합 중(GCS_COMPSTR 만)' 메시지는 전부 DefWindowProcW 로 가고,
-          DefWindowProcW 는 이를 기본 IME 창에 넘겨 **IME 자체의 흰 조합창**을 그린다.
-          예전 코드는 RESULTSTR 가 섞인 메시지만 return 0 하고 나머지는 넘겼다.
-          → "입"(확정과 다음 조합이 같이 온 메시지)은 인라인,
-            "력"(조합만 온 메시지)은 흰 상자 — 사용자가 본 증상과 정확히 일치.
-          또 Text 가 다시 그려질 때마다 Tk_SetCaretPos 가
-          ImmSetCompositionWindow(커서 위치) 를 불러 '화면 밖 유배'를 매번 되돌렸다
-          → 흰 상자가 커서 바로 옆에 나타난 이유.
-
-        해결: START/COMPOSITION/END 를 우리가 처리하고 0 을 돌려준다.
-        기본 IME 창이 조합 사실 자체를 모르므로 조합창을 그릴 수 없다.
+        Tk 8.6 TkWinChildProc 는 GCS_RESULTSTR 없는 WM_IME_COMPOSITION 을
+        DefWindowProcW 로 넘기고, 그러면 IME 가 자체 흰 조합창을 그린다.
+        여기서 전부 처리하고 0 을 돌려주므로 기본 IME 창은 조합 사실을 모른다.
         (후보창·한자 변환은 WM_IME_NOTIFY 경로라 그대로 동작한다.)
         """
+        self._imm_hwnd = hwnd
         try:
             if msg == WM_IME_SETCONTEXT:
                 # 조합창·안내창만 숨기고 후보창(한자 목록)은 남긴다
@@ -226,8 +322,10 @@ class ImeComposer:
                 return 0
         except Exception as ex:
             _dlog("proc-error", hwnd, repr(ex))
-            if msg in (WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION):
+            if msg in _IME_MSGS:
                 return 0
+        if _direct:
+            return 0
         return _DefSubclassProc(hwnd, msg, wp, lp)
 
     def handle_composition(self, flags, read=None):
@@ -290,7 +388,7 @@ class ImeComposer:
             pass
 
     def _caret(self):
-        """커서의 화면 좌표 (x, y, 높이) — 창 기준 클라이언트 좌표."""
+        """커서 위치 (x, y, 높이) — Toplevel 창 기준 클라이언트 좌표."""
         try:
             bbox = self.widget.bbox("insert")
         except Exception:
@@ -298,11 +396,18 @@ class ImeComposer:
         if not bbox:
             return None
         x, y, _w, h = bbox
+        # bbox 는 글자 칸 기준 — IME 창 좌표는 메시지를 받는 Toplevel 창 기준이다
+        try:
+            x += self.widget.winfo_rootx() - self.top.winfo_rootx()
+            y += self.widget.winfo_rooty() - self.top.winfo_rooty()
+        except Exception:
+            pass
         return int(x), int(y), int(h)
 
     def _read(self, kind):
         try:
-            ctx = imm32.ImmGetContext(self.hwnd)
+            hw = getattr(self, "_imm_hwnd", None) or self.hwnd
+            ctx = imm32.ImmGetContext(hw)
             if not ctx:
                 return ""
             try:
@@ -313,7 +418,7 @@ class ImeComposer:
                 imm32.ImmGetCompositionStringW(ctx, kind, buf, n)
                 return buf.raw[:n].decode("utf-16-le", "ignore")
             finally:
-                imm32.ImmReleaseContext(self.hwnd, ctx)
+                imm32.ImmReleaseContext(hw, ctx)
         except Exception:
             return ""
 
@@ -448,13 +553,14 @@ class ImeComposer:
 
     def _notify(self, action):
         try:
-            ctx = imm32.ImmGetContext(self.hwnd)
+            hw = getattr(self, "_imm_hwnd", None) or self.hwnd
+            ctx = imm32.ImmGetContext(hw)
             if not ctx:
                 return
             try:
                 imm32.ImmNotifyIME(ctx, NI_COMPOSITIONSTR, action, 0)
             finally:
-                imm32.ImmReleaseContext(self.hwnd, ctx)
+                imm32.ImmReleaseContext(hw, ctx)
         except Exception:
             pass
 

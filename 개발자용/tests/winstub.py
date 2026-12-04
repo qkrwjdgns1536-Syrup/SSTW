@@ -13,6 +13,8 @@ class _Fn:
         self.restype = None
 
     def __call__(self, *a, **k):
+        if self.__name__ in ("SetWindowSubclass", "RemoveWindowSubclass"):
+            return 1      # 서브클래스 설치는 성공한 것으로
         return 0
 
 
