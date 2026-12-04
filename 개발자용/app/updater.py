@@ -53,7 +53,7 @@ def _gh(args):
         return None
 
 
-def _urlopen_post(url, data, headers=None):
+def _urlopen_post(url, data, headers=None, timeout_ms=8000):
     """WinINet HTTP POST — data: bytes → 응답 bytes.
     (urllib 는 hashlib 이라 설치본에서 못 쓴다 — comci 도 이것만 사용)"""
     import urllib.parse as _up
@@ -125,7 +125,7 @@ def _urlopen(url, token=None, accept=None, out_path=None, timeout_ms=8000):
         if not hreq:
             raise RuntimeError("download failed: " + url)
         # 타임아웃 — 차단된 네트워크(학교 등)에서 무한 대기로 앱이 멈추는 것 방지 (사용자 제보)
-        tmo = ctypes.c_int(8000)
+        tmo = ctypes.c_int(int(timeout_ms))
         for opt in (2, 5, 6):          # CONNECT/SEND/RECEIVE (ms)
             try:
                 _wininet.InternetSetOptionA(hreq, opt, ctypes.byref(tmo), 4)
