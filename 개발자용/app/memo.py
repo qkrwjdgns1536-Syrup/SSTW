@@ -24,6 +24,7 @@ def _cp(src, dst):
         f.write(d)
 
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import messagebox
 import uuid
 
@@ -38,6 +39,7 @@ NOTE_SEL = "#e8d98a"       # 선택 영역 (하얀색 방지)
 NOTE_W, NOTE_H = 320, 280
 MIN_W, MIN_H = 200, 150
 FONT = ("Malgun Gothic", 11)
+CHK_FONT = ("Segoe UI Symbol", 12)   # 체크박스 ☐/☑ 글꼴
 
 # 메모 색 팔레트 — (배경, 테두리), 첫 항목이 기본값 (기존 노랑 유지)
 NOTE_PALETTE = (
@@ -369,6 +371,8 @@ class StickyNote(tk.Toplevel):
         elif tag.startswith("h_"):
             self.text.tag_configure(tag, background=tag[2:])
         self.text.tag_raise(tag)
+        # [v2.12.6] 선택(드래그) 표시는 항상 맨 위 — 예전엔 형광펜 색이 덮어 선택이 안 보였다
+        self.text.tag_raise("sel")
 
     def _set_color(self, a, b, hexcol):
         for t in list(self.text.tag_names()):
@@ -604,22 +608,32 @@ class StickyNote(tk.Toplevel):
 
     def _sync_check_styles(self):
         self.text.tag_configure("done", foreground=NOTE_MUTE, overstrike=True)
-        # 줄바꿈된 두 번째 줄부터는 박스 오른쪽 정렬 (shift+tab 느낌 — 사용자 요청)
-        self.text.tag_configure("chkline", lmargin1=26, lmargin2=26, tabs="26")
         # ☐/☑ 글자는 심볼 폰트 — 진짜 체크박스처럼 보이게 (사용자 요청)
-        self.text.tag_configure("chkbox", font=("Segoe UI Symbol", 12))
+        self.text.tag_configure("chkbox", font=CHK_FONT)
+        # [v2.12.6] 박스는 왼쪽 끝에 붙이고(일반 메모와 같은 위치), 두 줄 이상 넘어가면
+        # 박스 바로 뒤 첫 글자 위치에 맞춰 이어진다 (한글 Shift+Tab 내어쓰기처럼 — 사용자 요청)
+        self.text.tag_configure("chkline", lmargin1=0, lmargin2=self._chk_indent())
         n = int(self.text.index("end-1c").split(".")[0])
         for ln in range(1, n + 1):
             raw = self.text.get(f"{ln}.0", f"{ln}.end")
             if raw.startswith(("☐ ", "☑ ")):
                 self.text.tag_add("chkbox", f"{ln}.0", f"{ln}.2")
-                self.text.tag_add("chkline", f"{ln}.0", f"{ln}.end")
+                # 줄 끝 줄바꿈까지 포함 — 그래야 나중에 이어 친 글자도 이 태그를 물려받아
+                # 줄바꿈된 줄이 맨 왼쪽으로 튀어나오지 않는다 (예전 버그)
+                self.text.tag_add("chkline", f"{ln}.0", f"{ln}.end+1c")
             else:
-                self.text.tag_remove("chkline", f"{ln}.0", f"{ln}.end")
+                self.text.tag_remove("chkline", f"{ln}.0", f"{ln}.end+1c")
             if raw.startswith("☑ "):
                 self.text.tag_add("done", f"{ln}.0", f"{ln}.end")
             else:
                 self.text.tag_remove("done", f"{ln}.0", f"{ln}.end")
+
+    def _chk_indent(self):
+        """박스('☐ ') 폭 = 줄바꿈된 줄의 들여쓰기 위치."""
+        try:
+            return tkfont.Font(font=CHK_FONT).measure("☐ ")
+        except Exception:
+            return 22
 
     def _toggle_line_check(self, line):
         raw = self.text.get(f"{line}.0", f"{line}.end")
@@ -637,7 +651,7 @@ class StickyNote(tk.Toplevel):
 
     def _on_text_click(self, e):
         # 체크박스 칸(왼쪽 좁은 영역) 클릭 = 토글, 그 외 = 평소 커서
-        if self.check_mode and e.x < 36:
+        if self.check_mode and e.x < 12 + self._chk_indent():   # 12 = 본문 왼쪽 여백(padx)
             line = self.text.index(f"@{e.x},{e.y}").split(".")[0]
             # 박스가 있는 줄만 토글 — 일반 줄 왼쪽 클릭은 평소처럼 커서 이동
             if self.text.get(f"{line}.0", f"{line}.2") in ("☐ ", "☑ "):

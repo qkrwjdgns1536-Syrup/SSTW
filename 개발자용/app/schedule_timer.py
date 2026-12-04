@@ -25,6 +25,7 @@ from datetime import datetime
 from tkinter import ttk, messagebox, simpledialog
 
 import updater
+import ime_fix
 import neis
 from collapse import CollapseCircle, CIRCLES
 from memo import NoteManager
@@ -150,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.5"
+APP_VERSION = "2.12.6"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -2301,7 +2302,9 @@ class SettingsWindow(tk.Toplevel):
             blocks.append({"name": f"{i}교시", "start": min_to_hm(t), "end": min_to_hm(t + cls)})
             t += cls
             if lunch_len > 0 and i == lunch_after:
-                ls = max(t + brk, lunch_start)
+                # [v2.12.6] 점심은 입력한 시각 그대로 시작 (예전엔 쉬는 시간이 더해져 12:30 → 12:40).
+                # 앞 교시가 그보다 늦게 끝나면 끝나는 즉시 시작.
+                ls = max(t, lunch_start)
                 blocks.append({"name": "점심시간", "start": min_to_hm(ls), "end": min_to_hm(ls + lunch_len)})
                 t = ls + lunch_len
             if i < count:
@@ -3357,6 +3360,10 @@ def main():
     except Exception:
         pass
     w = Widget(root, cfg)
+    # [v2.12.6] 앱의 모든 입력칸(교사 이름 콤보박스 등)에 한글 인라인 조합 적용 —
+    # 예전엔 메모·시간표 이름 등 일부 칸에만 있어, 나머지 칸은 Windows 기본 조합 상자가
+    # 다른 글꼴로 떠 '한글이 커지는' 것처럼 보였다.
+    ime_fix.install_all(root)
 
     if cfg.get("first_run"):
         root.after(400, w.open_settings)
