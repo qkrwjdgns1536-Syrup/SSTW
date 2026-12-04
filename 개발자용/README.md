@@ -45,3 +45,18 @@ build.bat
 - `installer.iss` — Inno Setup 설치 프로그램 스크립트
 - 필요 도구: Python, `pip install pyinstaller`, [Inno Setup 6](https://jrsoftware.org/isdl.php)
 - 설정 파일 위치: `%APPDATA%\ScheduleTimerWidget\config.json`
+
+## 릴리스 체크리스트 (꼭 지키기 — v2.12.3 에서 어겨 설치 링크 404·자동 업데이트 중단)
+
+릴리스 에셋은 **딱 두 개**, 이름을 정확히:
+
+| 파일 | 이름 | 누가 쓰나 |
+|---|---|---|
+| 설치 파일 | `SSTW-setup-v{버전}.exe` (예: `SSTW-setup-v2.12.7.exe`) | 사람 — README 의 '최신 릴리스 페이지' 링크에서 받음 |
+| 앱 실행 파일 | `SSTW.exe` (**이름 고정, 버전 붙이지 말 것**) | 앱 자동 업데이트 — `updater.ASSET_NAME` 으로 정확히 찾음 |
+
+- 설치 파일 이름에는 반드시 `setup` 이 들어가야 한다 (앱 실행 파일과 헷갈리면 업데이트가 설치 프로그램을 앱 자리에 덮어쓴다).
+- 파일 이름은 ASCII 만 (한글 파일명은 GitHub 에서 깨진다).
+- 릴리스 후 `python mirror_push.py dist\SSTW.exe {버전}` (jsDelivr 미러 — 학교망 업데이트용).
+- 확인: README 링크로 들어가 설치 파일이 보이는지, `https://github.com/qkrwjdgns1536-Syrup/SSTW/releases/latest/download/SSTW.exe` 가 받아지는지.
+
