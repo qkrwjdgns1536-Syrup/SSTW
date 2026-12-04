@@ -15,6 +15,7 @@
 - 앱을 다시 실행하면 저장된 메모가 그대로 복원됨
 """
 import json
+import re
 import os
 import tkinter as tk
 from tkinter import messagebox
@@ -245,8 +246,8 @@ class StickyNote(tk.Toplevel):
         # 하단 서식 바 — 구글 Keep식: 선택한 글자에만 굵게·크기 적용
         # before=self.body 로 본문보다 먼저 배치 — 창이 아무리 짧아도 항상 보인다 (사용자 요청)
         self.check_mode = bool(note.get("check", False))
-        self.fmt = tk.Frame(self, bg=self.bg)
-        self.fmt.pack(side="bottom", fill="x", padx=8, pady=(0, 2), before=self.body)
+        self.fmt = tk.Frame(self, bg=self.bg, pady=0, highlightthickness=0, bd=0)
+        self.fmt.pack(side="bottom", fill="x", padx=6, pady=0, before=self.body)
         self._fmt_btn("B", self._toggle_bold)
         self._fmt_btn("A−", lambda: self._bump_size(-1))
         self._fmt_btn("A+", lambda: self._bump_size(1))
@@ -257,8 +258,11 @@ class StickyNote(tk.Toplevel):
             command=self._on_checkbtn, bg=self.bg, fg=NOTE_TEXT,
             activebackground=self.bg, activeforeground=NOTE_TEXT,
             selectcolor=self.bg, highlightthickness=0, bd=0, relief="flat",
-            font=("Malgun Gothic", 9), cursor="hand2", anchor="w")
+            font=("Malgun Gothic", 9), cursor="hand2", anchor="w", pady=0)
         self.chk_btn.pack(side="left", padx=(6, 0))
+        # 글씨 색 / 형광펜 (사용자 요청)
+        self._fmt_btn("글색", self._pick_color)
+        self._fmt_btn("형광펜", self._pick_hl)
         self._init_fmt_tags()
         self._apply_spans(note)
         self._sync_check_styles()
@@ -294,9 +298,10 @@ class StickyNote(tk.Toplevel):
         self.text.bind("<Control-y>", self._redo)
         self.text.bind("<Control-Shift-Z>", self._redo)
         self.text.bind("<Control-a>", self._select_all)
-        self.text.bind("<Control-c>", self._copy)
-        self.text.bind("<Control-x>", self._cut)
-        self.text.bind("<Control-v>", self._paste)
+        self.text.bind("<Control-b>", lambda e: (self._toggle_bold(), "break")[1])
+        self.text.bind("<Control-c>", self._copy_stripped)
+        self.text.bind("<Control-x>", self._cut_stripped)
+        self.text.bind("<Control-v>", self._paste_stripped)
 
         # 상단바: 드래그 이동 / 더블클릭 축소 / 우클릭 메뉴
         for item in (self.header,):
@@ -327,7 +332,7 @@ class StickyNote(tk.Toplevel):
     # -- 서식: 굵게 · 크기 · 체크박스 (구글 Keep식) ------------------------
     def _fmt_btn(self, label, cmd):
         lbl = tk.Label(self.fmt, text=label, bg=self.bg, fg=NOTE_MUTE,
-                       font=("Segoe UI", 10, "bold"), cursor="hand2", padx=8)
+                       font=("Segoe UI", 9, "bold"), cursor="hand2", padx=6, pady=0)
         lbl.pack(side="left")
         lbl.bind("<Button-1>", lambda e: cmd())
         lbl.bind("<Enter>", lambda e: lbl.config(fg=NOTE_TEXT))
@@ -337,6 +342,53 @@ class StickyNote(tk.Toplevel):
 
     # -- 서식: 선택한 글자에만 굵게·크기 (사용자 요청: 전체가 아니라 부분 적용) --
     _SIZES = (9, 11, 13, 16)   # 작게 / 보통 / 크게 / 아주 크게
+
+    def _ensure_tag(self, tag):
+        """c_색 = 글씨 색, h_색 = 형광펜(배경) 태그 — 만들 때 속성 부여."""
+        if tag.startswith("c_"):
+            self.text.tag_configure(tag, foreground=tag[2:])
+        elif tag.startswith("h_"):
+            self.text.tag_configure(tag, background=tag[2:])
+        self.text.tag_raise(tag)
+
+    def _set_color(self, a, b, hexcol):
+        for t in list(self.text.tag_names()):
+            if t.startswith("c_"):
+                self.text.tag_remove(t, a, b)
+        if hexcol:
+            tag = "c_" + hexcol
+            self._ensure_tag(tag)
+            self.text.tag_add(tag, a, b)
+        self.text.edit_modified(True)
+
+    def _set_hl(self, a, b, hexcol):
+        for t in list(self.text.tag_names()):
+            if t.startswith("h_"):
+                self.text.tag_remove(t, a, b)
+        if hexcol:
+            tag = "h_" + hexcol
+            self._ensure_tag(tag)
+            self.text.tag_add(tag, a, b)
+        self.text.edit_modified(True)
+
+    def _pick_color(self):
+        from tkinter import colorchooser
+        a, b = self._fmt_range()
+        _rgb, hexcol = colorchooser.askcolor(parent=self, title="글씨 색")
+        if hexcol:
+            self._set_color(a, b, str(hexcol))
+
+    def _pick_hl(self):
+        from tkinter import colorchooser
+        a, b = self._fmt_range()
+        # 이미 형광펜이면 같은 동작으로 지우기 (사용성)
+        for t in self.text.tag_names(a):
+            if t.startswith("h_"):
+                self._set_hl(a, b, None)
+                return
+        _rgb, hexcol = colorchooser.askcolor(parent=self, title="형광펜 색")
+        if hexcol:
+            self._set_hl(a, b, str(hexcol))
 
     def _init_fmt_tags(self):
         """굵기×크기 조합 태그 8개 (f_굵기크기) — 글자마다 다른 서식 가능."""
@@ -381,13 +433,35 @@ class StickyNote(tk.Toplevel):
         self._set_fmt("b" if w == "n" else "n", s, a, b)
 
     def _bump_size(self, d):
-        """선택한 글자의 크기만 단계 조절 (전체 아님 — 사용자 요청)."""
+        """선택한 글자의 크기만 단계 조절 (전체 아님).
+        [버그 수정] 굵은 줄+안 굵은 줄을 같이 선택해 크기를 바꾸면 전부 굵어지던 문제 —
+        글자별로 굵기는 그대로 두고 크기만 바꾼다."""
         a, b = self._fmt_range()
-        w, s = self._fmt_state_at(a)
         sizes = list(self._SIZES)
-        i = min(range(len(sizes)), key=lambda k: abs(sizes[k] - s))
-        i = max(0, min(len(sizes) - 1, i + d))
-        self._set_fmt(w, sizes[i], a, b)
+        def _cnt(i1, i2):
+            r = self.text.count(i1, i2, "chars")
+            return int(r[0]) if isinstance(r, tuple) else int(r or 0)
+
+        try:
+            i0, n = _cnt("1.0", a), _cnt(a, b)
+        except Exception:
+            n = 0
+        if n <= 0:
+            return
+        segs = []
+        for k in range(n):
+            idx = f"1.0+{i0 + k}c"
+            w, sz = self._fmt_state_at(idx)
+            i = min(range(len(sizes)), key=lambda x: abs(sizes[x] - sz))
+            i = max(0, min(len(sizes) - 1, i + d))
+            key = (w, sizes[i])
+            if segs and segs[-1][0] == key:
+                segs[-1][2] = idx + "+1c"
+            else:
+                segs.append([key, idx, idx + "+1c"])
+        for (w, sz), sa, sb in segs:
+            self._set_fmt(w, sz, sa, sb)
+        self.text.edit_modified(True)
 
     def _apply_spans(self, note):
         """저장된 서식(글자 범위별) 복원 + 옛 전체 서식 하위 호환."""
@@ -395,7 +469,8 @@ class StickyNote(tk.Toplevel):
         for span in spans:
             try:
                 s, e, tag = int(span[0]), int(span[1]), str(span[2])
-                if tag.startswith("f_") and e > s:
+                if tag.startswith(("f_", "c_", "h_")) and e > s:
+                    self._ensure_tag(tag)
                     self.text.tag_add(tag, f"1.0+{s}c", f"1.0+{e}c")
             except Exception:
                 pass
@@ -414,7 +489,7 @@ class StickyNote(tk.Toplevel):
             return int(n[0]) if isinstance(n, tuple) else int(n or 0)
 
         for t in sorted(self.text.tag_names()):
-            if not t.startswith("f_"):
+            if not t.startswith(("f_", "c_", "h_")):
                 continue
             rngs = self.text.tag_ranges(t)
             for i in range(0, len(rngs) - 1, 2):
@@ -423,6 +498,59 @@ class StickyNote(tk.Toplevel):
                     out.append([s, e, t])
         out.sort()
         return out
+
+    def _strip_boxes(self, txt):
+        out = []
+        for ln in txt.split("\n"):
+            if ln.startswith(("☐ ", "☑ ")):
+                ln = ln[2:]
+            out.append(ln)
+        return "\n".join(out)
+
+    def _copy_stripped(self, _e=None):
+        """복사 — 체크박스 기호는 복사하지 않는다 (버그 수정: 박스까지 복사되던 문제)."""
+        try:
+            if self.text.tag_ranges("sel"):
+                txt = self.text.get("sel.first", "sel.last")
+                self.clipboard_clear()
+                self.clipboard_append(self._strip_boxes(txt))
+        except Exception:
+            pass
+        return "break"
+
+    def _cut_stripped(self, _e=None):
+        self._copy_stripped()
+        try:
+            if self.text.tag_ranges("sel"):
+                self.text.delete("sel.first", "sel.last")
+                self.text.edit_modified(True)
+        except Exception:
+            pass
+        return "break"
+
+    def _paste_stripped(self, _e=None):
+        """붙여넣기 — 체크 모드면 붙은 줄에 박스를 자동으로 붙인다."""
+        try:
+            txt = self.clipboard_get()
+        except Exception:
+            return "break"
+        txt = self._strip_boxes(txt)
+        a, b = self._fmt_range()
+        self.text.delete(a, b)
+        self.text.insert(a, txt)
+        if self.check_mode:
+            m = re.search(r"\n", txt)
+            end_idx = self.text.index(f"{a}+{len(txt)}c")
+            # 붙여넣은 영역 각 줄에 ☐ 붙이기
+            s_ln = int(self.text.index(a).split(".")[0])
+            e_ln = int(self.text.index(end_idx).split(".")[0])
+            for ln in range(s_ln, e_ln + 1):
+                raw = self.text.get(f"{ln}.0", f"{ln}.end")
+                if raw and not raw.startswith(("☐ ", "☑ ")):
+                    self.text.insert(f"{ln}.0", "☐ ")
+            self._sync_check_styles()
+        self.text.edit_modified(True)
+        return "break"
 
     def _on_checkbtn(self):
         """체크박스 위젯에서 온 토글 — var 상태를 그대로 반영."""
@@ -451,6 +579,8 @@ class StickyNote(tk.Toplevel):
 
     def _sync_check_styles(self):
         self.text.tag_configure("done", foreground=NOTE_MUTE, overstrike=True)
+        # 줄바꿈된 두 번째 줄부터는 박스 오른쪽 정렬 (shift+tab 느낌 — 사용자 요청)
+        self.text.tag_configure("chkline", lmargin1=26, lmargin2=26, tabs="26")
         # ☐/☑ 글자는 심볼 폰트 — 진짜 체크박스처럼 보이게 (사용자 요청)
         self.text.tag_configure("chkbox", font=("Segoe UI Symbol", 12))
         n = int(self.text.index("end-1c").split(".")[0])
@@ -458,6 +588,9 @@ class StickyNote(tk.Toplevel):
             raw = self.text.get(f"{ln}.0", f"{ln}.end")
             if raw.startswith(("☐ ", "☑ ")):
                 self.text.tag_add("chkbox", f"{ln}.0", f"{ln}.2")
+                self.text.tag_add("chkline", f"{ln}.0", f"{ln}.end")
+            else:
+                self.text.tag_remove("chkline", f"{ln}.0", f"{ln}.end")
             if raw.startswith("☑ "):
                 self.text.tag_add("done", f"{ln}.0", f"{ln}.end")
             else:

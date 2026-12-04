@@ -1041,7 +1041,9 @@ class Widget:
             ne = self.cfg.get("neis") or {}
             # 소스 표식 포함 — 소스 전환(컴시간↔NEIS)은 변경이 아니라 다른 기준이므로 강조 X
             who = "%s|%s|%s" % (ne.get("teacher_raw") or "", ne.get("teacher") or "", tsrc)
-            self._tt_changed = tw_detect_changes(tweek, who)
+            if tweek:
+                self._tt_changed = tw_detect_changes(tweek, who)
+            # tweek 가 없어도 기존 강조를 유지한다 — 다음 주 시간표로 바뀌기 전까지 계속 (사용자 요청)
         if data:
             try:
                 self._tt_subjects = {int(k): v for k, v in (data.get("subjects") or {}).items()}
@@ -1585,6 +1587,27 @@ class NeisWindow(tk.Toplevel):
             n = w.cfg.get("neis") or {}
             self.hint.config(text=f"{n.get('name', '')} · 오늘 급식")
 
+    def _cur_period_num(self):
+        """지금 교시 번호 (사용자 시간표 기준) — 표에서 칸을 칠하려고 (사용자 요청)."""
+        try:
+            import re as _re
+            now = datetime.now()
+            if now.weekday() > 4:
+                return None
+            hm = now.strftime("%H:%M")
+            for g in self.widget.cfg.get("groups") or []:
+                days = g.get("days") or []
+                if now.weekday() not in days:
+                    continue
+                for blk in g.get("blocks") or []:
+                    if str(blk.get("start", "")) <= hm <= str(blk.get("end", "")):
+                        m = _re.search(r"(\d+)\s*교시", str(blk.get("name", "")))
+                        if m:
+                            return int(m.group(1))
+        except Exception:
+            pass
+        return None
+
     def _render_week(self, c):
         """월~금 5일 시간표 격자 — 오늘 강조, 내 학급/내 수업 전환."""
         w = self.widget
@@ -1626,6 +1649,7 @@ class NeisWindow(tk.Toplevel):
             else:
                 maxp = max(maxp, max((_as_int(k) for k in dd.keys()), default=0))
         lunch = maxp >= 5    # 4·5교시 사이 점심시간 (사용자 요청)
+        cur_p = self._cur_period_num()   # 지금 교시 강조용 (사용자 요청)
         # 구분선: 프레임 배경(track)이 1px 틈으로 보이는 격자 (사용자 요청)
         grid = tk.Frame(self.tt_frame, bg=c["track"])
         grid.pack(fill="both", expand=True, padx=6, pady=(2, 6))
@@ -1649,11 +1673,14 @@ class NeisWindow(tk.Toplevel):
                     txt = _merge_period(its)       # 남는 게 여럿이면 한 줄 병합
                 else:
                     txt = dd.get(p, "") or dd.get(str(p), "")
+                # 지금 교시 = 배경 강조 (사용자 요청: 목요일 3교시면 딱 그 칸)
+                now_hi = (cur_p is not None and d == ymd and p == cur_p)
                 tk.Label(grid, text=txt,
-                         font=("Segoe UI", 8, "bold") if chg else ("Segoe UI", 8),
+                         font=("Segoe UI", 8, "bold") if (chg or now_hi) else ("Segoe UI", 8),
                          wraplength=80,
-                         justify="center", bg=c["bg"],
-                         fg=c["accent"] if chg else c["fg"],
+                         justify="center",
+                         bg=c["accent"] if now_hi else c["bg"],
+                         fg=c["on_accent"] if now_hi else (c["accent"] if chg else c["fg"]),
                          padx=1, pady=2).grid(row=row, column=ci, sticky="nsew",
                                               padx=1, pady=1)
         if lunch:    # 점심시간 막대 (4·5교시 사이 — 가로로 긴 막대, 사용자 요청)
@@ -2576,11 +2603,14 @@ class SettingsWindow(tk.Toplevel):
                 ok, msg = False, "네트워크 오류 — 학교 네트워크라면 인터넷 연결을 확인해 주세요"
 
             def _done():
-                if ok:
-                    self.key_status.config(text="✓ 인증 성공 — " + msg, fg="#2c6e49")
-                    self._scan_classes()   # 키가 맞으면 학급 목록도 바로 새로
-                else:
-                    self.key_status.config(text="✗ 인증 실패 — " + msg, fg="#b03a3a")
+                try:
+                    if ok:
+                        self.key_status.config(text="✓ 인증 성공 — " + msg, fg="#2c6e49")
+                        self._scan_classes()   # 키가 맞으면 학급 목록도 바로 새로
+                    else:
+                        self.key_status.config(text="✗ 인증 실패 — " + msg, fg="#b03a3a")
+                except Exception:
+                    pass   # 창이 닫혔거나 네트워크가 이상해도 앱이 죽지 않는다 (사용자 제보: 강제종료)
             _ui(_done)
         threading.Thread(target=_work, daemon=True).start()
 
@@ -3065,10 +3095,15 @@ def _single_instance():
         if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
             u32 = ctypes.windll.user32
             hwnd = u32.FindWindowW(None, APP_NAME)
-            if hwnd:
+            # 기존 인스턴스가 죽어 멈춰 있으면(hung) 앞으로 띄우지 말고 새 인스턴스로 진행 —
+            # 학교에서 강제종료된 뒤 앱이 다시 안 켜지던 문제의 원인 (사용자 제보)
+            hung = bool(hwnd) and bool(u32.IsHungAppWindow(hwnd))
+            if hwnd and not hung:
                 u32.ShowWindow(hwnd, 9)        # SW_RESTORE (최소화였으면 복원)
                 u32.SetForegroundWindow(hwnd)
-            sys.exit(0)
+                sys.exit(0)
+            if not hwnd and not hung:
+                sys.exit(0)
     except SystemExit:
         raise
     except Exception:
