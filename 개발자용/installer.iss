@@ -3,7 +3,7 @@
 
 #define MyAppName "SSTW"
 ; 버전은 앱의 APP_VERSION 에서 빌드 시 자동 동기화됨 — gen_ver.py 가 이 줄을 갱신한다 (사용자 제보: 2.7.0 표시 문제)
-#define MyAppVersion "2.12.2"
+#define MyAppVersion "2.12.3"
 #define MyAppPublisher "Schedule Timer Widget"
 #define MyAppExeName "SSTW.exe"
 

@@ -150,7 +150,21 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.2"
+APP_VERSION = "2.12.3"
+def _fmt_exc(et=None, ev=None, tb=None):
+    """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
+    를 끌어오므로 쓰지 않는다 (선서 1)"""
+    if et is None:
+        et, ev, tb = __import__("sys").exc_info()
+    out = ["Traceback (most recent call last):"]
+    while tb is not None:
+        fr, co = tb.tb_frame, tb.tb_frame.f_code
+        out.append('  File "%s", line %d, in %s' % (co.co_filename, tb.tb_lineno, co.co_name))
+        tb = tb.tb_next
+    nm = getattr(et, "__name__", str(et))
+    out.append("%s: %s" % (nm, ev))
+    return "\n".join(out)
+
 
 
 def _as_int(v, d=0):
@@ -1378,11 +1392,10 @@ class Widget:
             self._render()
         except Exception:
             try:
-                import traceback
                 f = getattr(_install_crash_log, "file", None)
                 if f is not None:
                     f.write("[render]\n")
-                    traceback.print_exc(file=f)
+                    f.write(_fmt_exc() + chr(10))
             except Exception:
                 pass
             self._line_cache = self._last_state = self._last_big = None   # 다음 틱에 전부 다시 그림
@@ -3255,7 +3268,6 @@ def _install_crash_log():
     → %APPDATA%\\SSTW\\crash.log (64KB 넘으면 새로 시작)"""
     try:
         import faulthandler
-        import traceback
         os.makedirs(CONFIG_DIR, exist_ok=True)
         path = os.path.join(CONFIG_DIR, "crash.log")
         try:
@@ -3270,7 +3282,7 @@ def _install_crash_log():
         def _log(kind, et, ev, tb):
             try:
                 f.write("[%s] %s\n" % (kind, datetime.now().isoformat(timespec="seconds")))
-                traceback.print_exception(et, ev, tb, file=f)
+                f.write(_fmt_exc(et, ev, tb) + chr(10))
             except Exception:
                 pass
         sys.excepthook = lambda et, ev, tb: _log("main", et, ev, tb)

@@ -10,7 +10,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['ssl', '_ssl', 'lzma', '_lzma', 'bz2', '_bz2', 'tarfile', 'gzip', 'hashlib', '_hashlib', 'decimal', '_decimal', 'shutil', 'tempfile', 'webbrowser', 'csv', 'zipfile', 'http', 'urllib.request', 'email', 'xml', 'pydoc', 'unittest', 'logging', 'multiprocessing', 'concurrent'],
+    excludes=['ssl', '_ssl', 'lzma', '_lzma', 'bz2', '_bz2', 'tarfile', 'gzip', 'hashlib', '_hashlib', 'decimal', '_decimal', 'shutil', 'tempfile', 'webbrowser', 'csv', 'zipfile', 'inspect', 'traceback', 'dataclasses', 'http', 'email', 'urllib.request', 'xml', 'pydoc', 'unittest', 'logging', 'multiprocessing', 'concurrent', 'sqlite3', 'lib2to3', 'compression.zstd'],
     noarchive=False,
     optimize=0,
 )
