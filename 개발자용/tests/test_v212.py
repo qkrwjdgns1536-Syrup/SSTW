@@ -344,6 +344,11 @@ _st.SettingsWindow.generate(_gw)
 _st.messagebox.showinfo = _orig_info
 _lunch = [b for b in _gw.groups[0]["blocks"] if b["name"] == "점심시간"]
 check("점심시간이 입력한 12:30 에 시작", _lunch and _lunch[0]["start"] == "12:30", _lunch)
+_b = _gw.groups[0]["blocks"]
+_li = [i for i, b in enumerate(_b) if b["name"] == "점심시간"][0]
+check("점심 끝나면 바로 5교시 (13:35)", _b[_li + 1]["name"] == "5교시" and _b[_li + 1]["start"] == _b[_li]["end"] == "13:35",
+      _b[_li:_li + 2])
+check("5교시 다음은 평소처럼 쉬는 시간 10분", _b[_li + 2]["start"] == "14:30", _b[_li + 1:_li + 3])
 
 # (2) 모든 입력칸(ttk 콤보박스 포함)에 한글 인라인 조합 자동 적용
 from tkinter import ttk

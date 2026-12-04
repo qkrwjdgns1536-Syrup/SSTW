@@ -2307,6 +2307,7 @@ class SettingsWindow(tk.Toplevel):
                 ls = max(t, lunch_start)
                 blocks.append({"name": "점심시간", "start": min_to_hm(ls), "end": min_to_hm(ls + lunch_len)})
                 t = ls + lunch_len
+                continue      # [v2.12.6] 점심이 끝나면 쉬는 시간 없이 바로 다음 교시 (사용자 요청)
             if i < count:
                 t += brk
 
