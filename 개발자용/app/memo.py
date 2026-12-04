@@ -24,6 +24,7 @@ def _cp(src, dst):
         f.write(d)
 
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import messagebox
 import uuid
 
@@ -38,6 +39,7 @@ NOTE_SEL = "#e8d98a"       # 선택 영역 (하얀색 방지)
 NOTE_W, NOTE_H = 320, 280
 MIN_W, MIN_H = 200, 150
 FONT = ("Malgun Gothic", 11)
+CHK_FONT = ("Segoe UI Symbol", 12)   # 체크박스 ☐/☑ 글꼴
 
 # 메모 색 팔레트 — (배경, 테두리), 첫 항목이 기본값 (기존 노랑 유지)
 NOTE_PALETTE = (
@@ -229,7 +231,7 @@ class StickyNote(tk.Toplevel):
         self.body = tk.Frame(self, bg=self.bg)
         self.body.pack(fill="both", expand=True,
                        padx=(8, EDGE + 2), pady=(2, EDGE + 2))
-        self.text = tk.Text(self.body, wrap="word", font=FONT, height=3,
+        self.text = tk.Text(self.body, wrap="char", font=FONT, height=3,   # [v2.12.7] 글자 단위 줄바꿈 (띄어쓰기 없는 긴 글이 통째로 넘어가지 않게 — 사용자 요청)
                             bg=self.bg, fg=NOTE_TEXT, insertbackground=NOTE_TEXT,
                             selectbackground=_shade(self.bg, 0.88), selectforeground=NOTE_TEXT,
                             relief="flat", bd=0, highlightthickness=0,
@@ -369,6 +371,8 @@ class StickyNote(tk.Toplevel):
         elif tag.startswith("h_"):
             self.text.tag_configure(tag, background=tag[2:])
         self.text.tag_raise(tag)
+        # [v2.12.6] 선택(드래그) 표시는 항상 맨 위 — 예전엔 형광펜 색이 덮어 선택이 안 보였다
+        self.text.tag_raise("sel")
 
     def _set_color(self, a, b, hexcol):
         for t in list(self.text.tag_names()):
@@ -390,24 +394,109 @@ class StickyNote(tk.Toplevel):
             self.text.tag_add(tag, a, b)
         self.text.edit_modified(True)
 
+    # [v2.12.7] 색 견본판 — Word·한글처럼 버튼을 누르면 바로 고를 수 있는 기본 색.
+    # (Windows 색 대화상자의 '사용자 지정 색' 16칸은 Tk 가 붉은 계열로 채워 바꿀 수 없어,
+    #  견본판을 먼저 보여주고 '다른 색…' 으로만 대화상자를 연다 — 사용자 요청)
+    TEXT_COLORS = (
+        ("#000000", "검정"), ("#e53935", "빨강"), ("#fb8c00", "주황"), ("#c79100", "겨자"),
+        ("#43a047", "초록"), ("#00acc1", "청록"), ("#1e88e5", "파랑"), ("#3949ab", "남색"),
+        ("#8e24aa", "보라"), ("#d81b60", "분홍"),
+        ("#595959", "진회색"), ("#b71c1c", "진빨강"), ("#e65100", "진주황"), ("#795548", "갈색"),
+        ("#1b5e20", "진초록"), ("#006064", "진청록"), ("#0d47a1", "진파랑"), ("#1a237e", "진남색"),
+        ("#4a148c", "진보라"), ("#880e4f", "진분홍"),
+    )
+    HL_COLORS = (
+        ("#fff176", "노랑"), ("#c5e1a5", "연두"), ("#a5d6a7", "초록"), ("#b3e5fc", "하늘"),
+        ("#90caf9", "파랑"), ("#d1c4e9", "연보라"), ("#ce93d8", "보라"), ("#f8bbd0", "분홍"),
+        ("#ffab91", "살구"), ("#ffcc80", "주황"),
+        ("#ffff00", "형광 노랑"), ("#76ff03", "형광 연두"), ("#00e5ff", "형광 하늘"),
+        ("#ff80ab", "형광 분홍"), ("#ff9100", "형광 주황"), ("#ea80fc", "형광 보라"),
+        ("#eeeeee", "연회색"), ("#bdbdbd", "회색"), ("#ef9a9a", "연빨강"), ("#80cbc4", "민트"),
+    )
+
     def _pick_color(self):
-        from tkinter import colorchooser
         a, b = self._fmt_range()
-        _rgb, hexcol = colorchooser.askcolor(parent=self, title="글씨 색")
-        if hexcol:
-            self._set_color(a, b, str(hexcol))
+        self._color_popup("글씨 색", self.TEXT_COLORS,
+                          lambda col: self._set_color(a, b, col), clear=None)
 
     def _pick_hl(self):
-        from tkinter import colorchooser
         a, b = self._fmt_range()
-        # 이미 형광펜이면 같은 동작으로 지우기 (사용성)
-        for t in self.text.tag_names(a):
-            if t.startswith("h_"):
-                self._set_hl(a, b, None)
+        self._color_popup("형광펜", self.HL_COLORS,
+                          lambda col: self._set_hl(a, b, col),
+                          clear=lambda: self._set_hl(a, b, None))
+
+    def _color_popup(self, title, colors, on_pick, clear=None):
+        """서식 바 위에 뜨는 색 견본판 (10×2) + '다른 색…' (+ 형광펜은 '지우기')."""
+        old = getattr(self, "_cpop", None)
+        if old is not None and old.winfo_exists():
+            old.destroy()
+        pop = tk.Toplevel(self)
+        self._cpop = pop
+        pop.overrideredirect(True)
+        try:
+            pop.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        frame = tk.Frame(pop, bg="#ffffff", highlightbackground="#c8c8c8",
+                         highlightthickness=1, padx=8, pady=6)
+        frame.pack()
+        tk.Label(frame, text=title, bg="#ffffff", fg="#5a5f6e",
+                 font=("Malgun Gothic", 9, "bold")).grid(row=0, column=0, columnspan=10,
+                                                          sticky="w", pady=(0, 4))
+
+        def choose(col):
+            pop.destroy()
+            on_pick(col)
+
+        for i, (col, name) in enumerate(colors):
+            sw = tk.Frame(frame, bg=col, width=20, height=20, cursor="hand2",
+                          highlightbackground="#d0d0d0", highlightthickness=1)
+            sw.grid(row=1 + i // 10, column=i % 10, padx=2, pady=2)
+            sw.bind("<Button-1>", lambda e, c=col: choose(c))
+            sw.bind("<Enter>", lambda e, w=sw: w.config(highlightbackground="#333333"))
+            sw.bind("<Leave>", lambda e, w=sw: w.config(highlightbackground="#d0d0d0"))
+        bar = tk.Frame(frame, bg="#ffffff")
+        bar.grid(row=3, column=0, columnspan=10, sticky="we", pady=(6, 0))
+
+        def more():
+            pop.destroy()
+            from tkinter import colorchooser
+            _rgb, hexcol = colorchooser.askcolor(parent=self, title=title + " — 다른 색")
+            if hexcol:
+                on_pick(str(hexcol))
+
+        def link(text, cmd, side):
+            l = tk.Label(bar, text=text, bg="#ffffff", fg="#1e66d0", cursor="hand2",
+                         font=("Malgun Gothic", 9))
+            l.pack(side=side)
+            l.bind("<Button-1>", lambda e: cmd())
+        link("다른 색…", more, "left")
+        if clear is not None:
+            link("형광펜 지우기", lambda: (pop.destroy(), clear()), "right")
+        # 서식 바 바로 위에 (화면 밖이면 안쪽으로)
+        pop.update_idletasks()
+        pw, ph = pop.winfo_reqwidth(), pop.winfo_reqheight()
+        x = self.fmt.winfo_rootx()
+        y = self.fmt.winfo_rooty() - ph - 4
+        try:
+            x, y = clamp_to_screen(x, y, pw, ph, self.winfo_screenwidth(),
+                                   self.winfo_screenheight())
+        except Exception:
+            pass
+        pop.geometry(f"+{x}+{y}")
+        pop.bind("<Escape>", lambda e: pop.destroy())
+        def _maybe_close():
+            # 견본판 밖(메모 본문·다른 창)으로 포커스가 가면 닫는다
+            if not pop.winfo_exists():
                 return
-        _rgb, hexcol = colorchooser.askcolor(parent=self, title="형광펜 색")
-        if hexcol:
-            self._set_hl(a, b, str(hexcol))
+            try:
+                f = pop.focus_get()
+            except Exception:
+                f = None
+            if f is None or not str(f).startswith(str(pop)):
+                pop.destroy()
+        pop.bind("<FocusOut>", lambda e: pop.after(150, _maybe_close))
+        pop.focus_force()
 
     def _init_fmt_tags(self):
         """굵기×크기 조합 태그 8개 (f_굵기크기) — 글자마다 다른 서식 가능."""
@@ -604,22 +693,32 @@ class StickyNote(tk.Toplevel):
 
     def _sync_check_styles(self):
         self.text.tag_configure("done", foreground=NOTE_MUTE, overstrike=True)
-        # 줄바꿈된 두 번째 줄부터는 박스 오른쪽 정렬 (shift+tab 느낌 — 사용자 요청)
-        self.text.tag_configure("chkline", lmargin1=26, lmargin2=26, tabs="26")
         # ☐/☑ 글자는 심볼 폰트 — 진짜 체크박스처럼 보이게 (사용자 요청)
-        self.text.tag_configure("chkbox", font=("Segoe UI Symbol", 12))
+        self.text.tag_configure("chkbox", font=CHK_FONT)
+        # [v2.12.6] 박스는 왼쪽 끝에 붙이고(일반 메모와 같은 위치), 두 줄 이상 넘어가면
+        # 박스 바로 뒤 첫 글자 위치에 맞춰 이어진다 (한글 Shift+Tab 내어쓰기처럼 — 사용자 요청)
+        self.text.tag_configure("chkline", lmargin1=0, lmargin2=self._chk_indent())
         n = int(self.text.index("end-1c").split(".")[0])
         for ln in range(1, n + 1):
             raw = self.text.get(f"{ln}.0", f"{ln}.end")
             if raw.startswith(("☐ ", "☑ ")):
                 self.text.tag_add("chkbox", f"{ln}.0", f"{ln}.2")
-                self.text.tag_add("chkline", f"{ln}.0", f"{ln}.end")
+                # 줄 끝 줄바꿈까지 포함 — 그래야 나중에 이어 친 글자도 이 태그를 물려받아
+                # 줄바꿈된 줄이 맨 왼쪽으로 튀어나오지 않는다 (예전 버그)
+                self.text.tag_add("chkline", f"{ln}.0", f"{ln}.end+1c")
             else:
-                self.text.tag_remove("chkline", f"{ln}.0", f"{ln}.end")
+                self.text.tag_remove("chkline", f"{ln}.0", f"{ln}.end+1c")
             if raw.startswith("☑ "):
                 self.text.tag_add("done", f"{ln}.0", f"{ln}.end")
             else:
                 self.text.tag_remove("done", f"{ln}.0", f"{ln}.end")
+
+    def _chk_indent(self):
+        """박스('☐ ') 폭 = 줄바꿈된 줄의 들여쓰기 위치."""
+        try:
+            return tkfont.Font(font=CHK_FONT).measure("☐ ")
+        except Exception:
+            return 22
 
     def _toggle_line_check(self, line):
         raw = self.text.get(f"{line}.0", f"{line}.end")
@@ -637,7 +736,7 @@ class StickyNote(tk.Toplevel):
 
     def _on_text_click(self, e):
         # 체크박스 칸(왼쪽 좁은 영역) 클릭 = 토글, 그 외 = 평소 커서
-        if self.check_mode and e.x < 36:
+        if self.check_mode and e.x < 12 + self._chk_indent():   # 12 = 본문 왼쪽 여백(padx)
             line = self.text.index(f"@{e.x},{e.y}").split(".")[0]
             # 박스가 있는 줄만 토글 — 일반 줄 왼쪽 클릭은 평소처럼 커서 이동
             if self.text.get(f"{line}.0", f"{line}.2") in ("☐ ", "☑ "):

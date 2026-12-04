@@ -324,6 +324,147 @@ with open(fake, "wb") as f:
     f.write(b"MZ" + b"x" * 1_100_000)
 check("정상 exe 인정", updater._valid_exe(fake) is True)
 
+
+# ---------------------------------------------------------------- v2.12.6 사용자 요청 4건
+# (1) 점심은 입력한 시각 그대로
+class _V:
+    def __init__(self, v): self.v = v
+    def get(self): return self.v
+_gw = type("G", (), {})()
+_gw.gen_vars = {k: _V(v) for k, v in dict(start="09:00", count="7", cls="45", brk="10",
+                                          lunch_after="4", lunch_start="12:30", lunch_len="65").items()}
+_gw.groups = [{"name": "t", "days": [0], "blocks": []}]
+_gw.group_idx = 0
+_gw._rebuild_rows = lambda: None
+_gw.widget = None
+import schedule_timer as _st
+_orig_info = _st.messagebox.showinfo
+_st.messagebox.showinfo = lambda *a, **k: None
+_st.SettingsWindow.generate(_gw)
+_st.messagebox.showinfo = _orig_info
+_lunch = [b for b in _gw.groups[0]["blocks"] if b["name"] == "점심시간"]
+check("점심시간이 입력한 12:30 에 시작", _lunch and _lunch[0]["start"] == "12:30", _lunch)
+_b = _gw.groups[0]["blocks"]
+_li = [i for i, b in enumerate(_b) if b["name"] == "점심시간"][0]
+check("점심 끝나면 바로 5교시 (13:35)", _b[_li + 1]["name"] == "5교시" and _b[_li + 1]["start"] == _b[_li]["end"] == "13:35",
+      _b[_li:_li + 2])
+check("5교시 다음은 평소처럼 쉬는 시간 10분", _b[_li + 2]["start"] == "14:30", _b[_li + 1:_li + 3])
+
+# (2) 모든 입력칸(ttk 콤보박스 포함)에 한글 인라인 조합 자동 적용
+from tkinter import ttk
+tw = tk.Toplevel(root)
+cb = ttk.Combobox(tw, values=["가", "나"])
+cb.pack()
+check("install_all 동작", ime_fix.install_all(root))
+tw.update()
+cb.focus_force()
+tw.update()
+check("포커스 받은 콤보박스에 조합기 자동 설치", getattr(cb, "_ime_composer", None) is not None)
+hk = ime_fix._HOOKS.get(int(tw.winfo_id()))
+if hk is not None:
+    cc = cb._ime_composer
+    cb.insert(0, "박정")
+    cb.icursor("end")
+    hk._proc(int(tw.winfo_id()), ime_fix.WM_IME_STARTCOMPOSITION, 0, 0, 0, 0)
+    cc._read = lambda k: "후" if k == ime_fix.GCS_COMPSTR else ""
+    hk._proc(int(tw.winfo_id()), ime_fix.WM_IME_COMPOSITION, 0, ime_fix.GCS_COMPSTR, 0, 0)
+    mid_cb = cb.get()
+    cc._read = lambda k: "훈" if k == ime_fix.GCS_RESULTSTR else ""
+    hk._proc(int(tw.winfo_id()), ime_fix.WM_IME_COMPOSITION, 0, ime_fix.GCS_RESULTSTR, 0, 0)
+    hk._proc(int(tw.winfo_id()), ime_fix.WM_IME_ENDCOMPOSITION, 0, 0, 0, 0)
+    check("콤보박스 조합 중 글자가 칸 안에 인라인 ('박정후')", mid_cb == "박정후", mid_cb)
+    check("콤보박스 결과 '박정훈'", cb.get() == "박정훈", cb.get())
+else:
+    check("콤보박스 창 훅 설치", False)
+
+# (3)(4) 메모: 형광펜 위 선택 표시, 체크박스 왼쪽 붙임 + 내어쓰기
+win2 = mgr.new_note()
+t2 = win2.text
+t2.insert("1.0", "형광펜 글씨")
+win2._ensure_tag("h_#fff59d")
+t2.tag_add("h_#fff59d", "1.0", "1.end")
+t2.tag_add("sel", "1.0", "1.3")
+_tags = t2.tag_names("1.1")
+check("선택 표시가 형광펜보다 위", _tags.index("sel") > _tags.index("h_#fff59d"), _tags)
+t2.delete("1.0", "end")
+t2.insert("1.0", "할 일")
+win2.check_var.set(True)
+win2._on_checkbtn()
+win2.update()
+t2.insert("1.end", " 아니 이렇게 해달라는게 아니었는데 왜이러지 줄이 길어지면 어떻게 되나 봅시다 " * 2)
+win2.update()
+_x_box = t2.bbox("1.0")[0]
+_x_first = t2.bbox("1.2")[0]
+# 줄바꿈된 두 번째 화면 줄의 첫 글자 위치
+_wrapped = None
+for i in range(3, len(t2.get("1.0", "1.end"))):
+    bb = t2.bbox(f"1.{i}")
+    if bb and bb[1] > t2.bbox("1.0")[1] + 5:
+        _wrapped = bb[0]
+        break
+check("체크박스가 왼쪽 끝(본문 여백)에 붙음", _x_box <= 14, _x_box)
+check("줄바꿈된 줄이 박스 뒤 첫 글자에 세로 정렬 (나중에 친 글자 포함)",
+      _wrapped is not None and abs(_wrapped - _x_first) <= 2, (_x_first, _wrapped))
+
+
+# ---------------------------------------------------------------- v2.12.7 사용자 요청 3건
+# (1) 띄어쓰기 없는 긴 글: 체크박스 뒤에서 바로 이어지고 글자 단위로 줄바꿈
+win3 = mgr.new_note()
+t3b = win3.text
+t3b.insert("1.0", "할일")
+win3.check_var.set(True)
+win3._on_checkbtn()
+t3b.insert("1.end", "ㅇ" * 60)
+win3.update()
+check("메모 줄바꿈 = 글자 단위", str(t3b.cget("wrap")) == "char", t3b.cget("wrap"))
+_y_box = t3b.dlineinfo("1.0")[1]      # 화면 줄의 위치 (글꼴 크기가 달라도 같은 줄이면 같음)
+_y_after = t3b.dlineinfo("1.2")[1]
+check("박스 바로 뒤 글자가 같은 줄에 (긴 글이 통째로 다음 줄로 안 넘어감)", _y_box == _y_after, (_y_box, _y_after))
+_lines = sorted({t3b.dlineinfo(f"1.{i}")[1] for i in range(2, 64) if t3b.dlineinfo(f"1.{i}")})
+_x2 = [t3b.bbox(f"1.{i}")[0] for i in range(2, 64) if t3b.dlineinfo(f"1.{i}") and t3b.dlineinfo(f"1.{i}")[1] == _lines[1]][0] if len(_lines) > 1 else None
+check("둘째 줄도 박스 뒤 글자 위치에 정렬", _x2 is not None and abs(_x2 - t3b.bbox("1.2")[0]) <= 2, (_x2, t3b.bbox("1.2")[0]))
+
+# (2) 색 견본판
+t3b.tag_add("sel", "1.2", "1.6")
+win3._pick_hl()
+win3.update()
+pop = win3._cpop
+sws = [w for w in pop.winfo_children()[0].winfo_children() if isinstance(w, tk.Frame) and str(w.cget("cursor")) == "hand2"]
+check("형광펜 견본판: 색 20가지", len(sws) == 20, len(sws))
+_cols = {str(w.cget("bg")).lower() for w in sws}
+check("형광펜 색이 다양함 (붉은 계열만이 아님)", {"#fff176", "#b3e5fc", "#c5e1a5", "#d1c4e9"} <= _cols, _cols)
+sws[3].event_generate("<Button-1>")
+win3.update()
+check("견본판에서 고른 색이 선택 글자에 적용", "h_#b3e5fc" in t3b.tag_names("1.3"), t3b.tag_names("1.3"))
+check("고르면 견본판 닫힘", not pop.winfo_exists())
+t3b.tag_add("sel", "1.2", "1.6")
+win3._pick_hl()
+win3.update()
+_clear = [w for w in win3._cpop.winfo_children()[0].winfo_children() if isinstance(w, tk.Frame)][-1]
+[l for l in _clear.winfo_children() if l.cget("text") == "형광펜 지우기"][0].event_generate("<Button-1>")
+win3.update()
+check("'형광펜 지우기'", not any(t.startswith("h_") for t in t3b.tag_names("1.3")), t3b.tag_names("1.3"))
+t3b.tag_add("sel", "1.2", "1.4")
+win3._pick_color()
+win3.update()
+_tc = [w for w in win3._cpop.winfo_children()[0].winfo_children() if isinstance(w, tk.Frame) and str(w.cget("cursor")) == "hand2"]
+check("글색 견본판: 색 20가지", len(_tc) == 20, len(_tc))
+win3._cpop.destroy()
+
+# (3) D-Day 창: 타이머가 화면 오른쪽 끝이어도 창 전체가 화면 안
+import dday as _dd
+_sw = root.winfo_screenwidth()
+_tm = tk.Toplevel(root)
+_tm.geometry(f"336x182+{_sw - 346}+40")
+_tm.update()
+_dw = _dd.DdayWindow(_tm, store=_dd.DDayStore(os.path.join(tmp, "dd.json")))
+_dw.update()
+check("D-Day 창이 화면 안 (✕ 보임)", _dw.winfo_x() + _dw.winfo_width() <= _sw, (_dw.winfo_x(), _dw.winfo_width(), _sw))
+check("D-Day 창 오른쪽 끝을 타이머에 맞춤", abs((_dw.winfo_x() + 440) - (_sw - 346 + 336)) <= 2,
+      (_dw.winfo_x() + 440, _sw - 10))
+check("D-Day 창은 타이머 바로 아래", _dw.winfo_y() >= 40 + 182, _dw.winfo_y())
+_dw.destroy(); _tm.destroy()
+
 # ---------------------------------------------------------------- 결과
 ok = sum(1 for _, c, _ in RESULTS if c)
 for name, c, d in RESULTS:

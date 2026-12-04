@@ -336,6 +336,7 @@ def _dlog(tag, hwnd=0, extra=""):
 _next_id = [1]
 _LIVE = []     # 살아 있는 조합기 — 콜백 객체가 GC 되어 크래시하는 일 방지
 _HOOKS = {}    # HWND → _WindowHook (Toplevel 창·래퍼 창마다 하나)
+_GRAVE = []    # 해제한 훅도 콜백 객체는 끝까지 보관 (remove() 설명 참고)
 _IME_MSGS = (WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION)
 
 
@@ -362,6 +363,11 @@ class _WindowHook:
         except Exception:
             pass
         _HOOKS.pop(self.hwnd, None)
+        # [v2.12.5] 콜백 객체는 절대 해제하지 않는다. 이 remove() 는 <Destroy> 바인딩에서
+        # 불리는데, 그 바인딩 자체가 이 훅의 창 프로시저 실행 도중(Tk 가 메시지 처리 끝에
+        # 이벤트 큐를 돌릴 때) 실행될 수 있다. 그때 콜백 코드가 해제되면 돌아갈 곳이
+        # 사라져 프로세스가 죽는다. 훅 하나는 수백 바이트 — 보관 비용은 무시할 만하다.
+        _GRAVE.append(self)
 
     def focused(self):
         """Tk 포커스를 가진 위젯의 조합기 (없으면 None) — Tcl C API 로 조회."""
@@ -690,3 +696,34 @@ def install(widget, bg=None, fg=None, font=None):
     except Exception:
         _dlog("install-exception", 0)
         return None
+
+
+_AUTO_CLASSES = ("Entry", "TEntry", "TCombobox")
+
+
+def install_all(root):
+    """[v2.12.6] 앱 전체의 한 줄 입력칸에 자동 설치 — 칸이 처음 포커스를 받을 때.
+    (클래스 바인딩이라 앞으로 만들어지는 창의 칸에도 적용된다. 이미 설치된 칸은 건너뜀)"""
+    try:
+        if not _RAW.init(root):
+            return False
+
+        def _on_focus(e):
+            w = e.widget
+            if isinstance(w, str) or getattr(w, "_ime_composer", None) is not None:
+                return
+            try:
+                if str(w.cget("state")) in ("readonly", "disabled"):
+                    return
+            except Exception:
+                pass
+            comp = install(w)
+            if comp is not None:
+                comp._install()
+        for cls in _AUTO_CLASSES:
+            root.bind_class(cls, "<FocusIn>", _on_focus, add="+")
+        return True
+    except Exception:
+        _dlog("install-all-exception", 0)
+        return False
+

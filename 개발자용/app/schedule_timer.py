@@ -25,6 +25,7 @@ from datetime import datetime
 from tkinter import ttk, messagebox, simpledialog
 
 import updater
+import ime_fix
 import neis
 from collapse import CollapseCircle, CIRCLES
 from memo import NoteManager
@@ -150,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.4"
+APP_VERSION = "2.12.7"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -1956,7 +1957,10 @@ class SettingsWindow(tk.Toplevel):
         # 편집 중인 요일별 시간표 그룹 (저장 전까지는 사본만 다룸)
         self.groups = json.loads(json.dumps(self.widget.cfg.get("groups", [])))
         if not self.groups:
-            self.groups = default_groups()
+            # [v2.12.5 버그 수정] 첫 설치는 그룹이 0개 → '시간표 만들기'·이름 바꾸기 등이
+            # groups[0] 에서 IndexError (crash.log 실측: generate line 2307).
+            # 일정이 빈 그룹 하나(월~금)로 시작한다 — 내용은 여전히 공백.
+            self.groups = [{"name": "기본 시간표", "days": [0, 1, 2, 3, 4], "blocks": []}]
         self.group_idx = 0
 
         nb = ttk.Notebook(self)
@@ -2298,12 +2302,18 @@ class SettingsWindow(tk.Toplevel):
             blocks.append({"name": f"{i}교시", "start": min_to_hm(t), "end": min_to_hm(t + cls)})
             t += cls
             if lunch_len > 0 and i == lunch_after:
-                ls = max(t + brk, lunch_start)
+                # [v2.12.6] 점심은 입력한 시각 그대로 시작 (예전엔 쉬는 시간이 더해져 12:30 → 12:40).
+                # 앞 교시가 그보다 늦게 끝나면 끝나는 즉시 시작.
+                ls = max(t, lunch_start)
                 blocks.append({"name": "점심시간", "start": min_to_hm(ls), "end": min_to_hm(ls + lunch_len)})
                 t = ls + lunch_len
+                continue      # [v2.12.6] 점심이 끝나면 쉬는 시간 없이 바로 다음 교시 (사용자 요청)
             if i < count:
                 t += brk
 
+        if not self.groups:
+            self.groups = [{"name": "기본 시간표", "days": [0, 1, 2, 3, 4], "blocks": []}]
+            self.group_idx = 0
         self.groups[self.group_idx]["blocks"] = blocks
         self._rebuild_rows()
         messagebox.showinfo("완료", f"{count}교시 시간표를 만들었어요. '저장'을 눌러 적용하세요.", parent=self)
@@ -3351,6 +3361,10 @@ def main():
     except Exception:
         pass
     w = Widget(root, cfg)
+    # [v2.12.6] 앱의 모든 입력칸(교사 이름 콤보박스 등)에 한글 인라인 조합 적용 —
+    # 예전엔 메모·시간표 이름 등 일부 칸에만 있어, 나머지 칸은 Windows 기본 조합 상자가
+    # 다른 글꼴로 떠 '한글이 커지는' 것처럼 보였다.
+    ime_fix.install_all(root)
 
     if cfg.get("first_run"):
         root.after(400, w.open_settings)

@@ -469,6 +469,27 @@ class CalendarFrame(tk.Frame):
 
 
 
+def _work_area(x, y, sw, sh):
+    """(x, y) 가 속한 모니터의 작업 영역 (left, top, right, bottom) — 실패 시 주 화면."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _MI(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+        u = ctypes.windll.user32
+        hmon = u.MonitorFromPoint(wintypes.POINT(int(x), int(y)), 2)
+        mi = _MI()
+        mi.cbSize = ctypes.sizeof(_MI)
+        if hmon and u.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            r = mi.rcWork
+            return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    return 0, 0, sw, sh
+
+
 class DdayWindow(tk.Toplevel):
     """제목 "D-Day" 의 관리 창.
 
@@ -498,13 +519,20 @@ class DdayWindow(tk.Toplevel):
         except Exception:
             pass
         # 타이머 기준으로 배치 (사용자 요청: 주모니터가 아닌 타이머 기준)
+        W, H = 440, 360
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         try:
             px, py = self.master.winfo_x(), self.master.winfo_y()
-            ph = self.master.winfo_height()
+            pw, ph = self.master.winfo_width(), self.master.winfo_height()
             x, y = px, py + ph + 8
+            # [v2.12.7] D-Day 창(440)은 타이머(336)보다 넓다 — 타이머가 화면 오른쪽에 있으면
+            # 오른쪽 끝을 타이머에 맞춘다 (예전엔 화면 밖으로 나가 ✕ 가 안 보였다 — 사용자 요청)
+            mx0, _my0, mx1, _my1 = _work_area(px + pw // 2, py + ph // 2, sw, sh)
+            if x + W > mx1 - 8:
+                x = px + pw - W
+            x = max(mx0 + 8, x)
         except Exception:
-            sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-            x, y = max(8, sw - 500), max(8, sh // 2 - 220)
+            x, y = max(8, sw - W - 60), max(8, sh // 2 - 220)
         # 위치 기억 — 사용자가 옮긴 곳에서 다시 열림 (시간표·급식과 동일, 사용자 요청)
         try:
             saved = ((self.widget_ref.cfg.get("win_pos") or {}).get("dday") or [])
@@ -512,9 +540,15 @@ class DdayWindow(tk.Toplevel):
                 x, y = int(saved[0]), int(saved[1])
         except Exception:
             pass
+        # 어떤 경우에도 창 전체가 그 모니터 안에 보이게 (저장된 위치가 화면 밖이어도)
+        try:
+            from resize import clamp_to_screen
+            x, y = clamp_to_screen(x, y, W, H, sw, sh)
+        except Exception:
+            x, y = max(0, min(x, sw - W)), max(0, min(y, sh - H))
         self._last_xy = None
         self._save_job = None
-        self.geometry(f"440x360+{x}+{y}")
+        self.geometry(f"{W}x{H}+{x}+{y}")
         self.bind("<Configure>", self._on_move)
         self.minsize(MIN_W, MIN_H)
 
