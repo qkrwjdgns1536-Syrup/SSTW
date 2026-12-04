@@ -8,7 +8,13 @@
 import json
 import os
 import re
-import shutil
+def _cp(src, dst):
+    """shutil 대용 — bz2/lzma 를 끌어오지 않아 용량 2MB 절약 (선서 1)"""
+    with open(src, "rb") as f:
+        d = f.read()
+    with open(dst, "wb") as f:
+        f.write(d)
+
 import subprocess
 import sys
 import ctypes
@@ -389,7 +395,7 @@ def apply_update(new_exe):
         staged = cur + ".new"
         if os.path.exists(staged):
             os.remove(staged)
-        shutil.copy2(new_exe, staged)
+        _cp(new_exe, staged)
         with open(staged, "rb") as f:
             os.fsync(f.fileno())
         os.rename(cur, bak)

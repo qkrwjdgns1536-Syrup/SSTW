@@ -4,9 +4,19 @@ import ctypes
 import json
 import os
 import re
-import shutil
+def _cp(src, dst):
+    """shutil 대용 — bz2/lzma 를 끌어오지 않아 용량 2MB 절약 (선서 1)"""
+    with open(src, "rb") as f:
+        d = f.read()
+    with open(dst, "wb") as f:
+        f.write(d)
+
 import sys
-import tempfile
+def _tmpdir():
+    """tempfile 대용 — tempfile 은 shutil 를 끌어와 bz2/lzma(2MB) 를 넣는다 (선서 1)"""
+    return (os.environ.get("TEMP") or os.environ.get("TMP")
+            or os.path.join(os.environ.get("LOCALAPPDATA", "."), "Temp"))
+
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
@@ -39,7 +49,7 @@ def migrate_config_dir():
     """구 설정 폴더(ScheduleTimerWidget) → 새 폴더(SSTW) 1회 이전 (설정·메모·D-Day 보존)."""
     try:
         if os.path.isdir(OLD_CONFIG_DIR) and not os.path.isdir(CONFIG_DIR):
-            shutil.move(OLD_CONFIG_DIR, CONFIG_DIR)
+            os.replace(OLD_CONFIG_DIR, CONFIG_DIR)
     except Exception:
         pass
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
@@ -256,7 +266,7 @@ def load_config():
             # [v2.12] 깨진 설정은 지우지 말고 보관 — 예전엔 기본값으로 시작한 뒤
             # 다음 저장이 덮어써 학교·시간표 설정이 영영 사라질 수 있었다
             try:
-                shutil.copy2(path, path + ".broken-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
+                _cp(path, path + ".broken-" + datetime.now().strftime("%Y%m%d-%H%M%S"))
             except Exception:
                 pass
             continue
@@ -617,7 +627,7 @@ def run_update_check(root, cfg, status_cb=None, prompt=True):
                 offer(cached)
                 return
             say(f"새 버전 v{ver} 다운로드 중...")
-            dest = os.path.join(tempfile.gettempdir(), "ScheduleTimerWidget-update")
+            dest = os.path.join(_tmpdir(), "ScheduleTimerWidget-update")
             path = updater.download_asset(rel["tag"], dest, cfg.get("update_token") or None)
             if not path:
                 say(getattr(updater, "LAST_ERROR", "") or "다운로드에 실패했어요")

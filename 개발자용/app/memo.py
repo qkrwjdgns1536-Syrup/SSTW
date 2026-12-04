@@ -16,7 +16,13 @@
 """
 import json
 import os
-import shutil
+def _cp(src, dst):
+    """shutil 대용 — bz2/lzma 를 끌어오지 않아 용량 2MB 절약 (선서 1)"""
+    with open(src, "rb") as f:
+        d = f.read()
+    with open(dst, "wb") as f:
+        f.write(d)
+
 import tkinter as tk
 from tkinter import messagebox
 import uuid
@@ -107,7 +113,7 @@ class NotesStore:
                 # 예전엔 빈 상태로 시작한 뒤 다음 저장이 덮어써 메모가 영영 사라질 수 있었다
                 try:
                     import time as _t
-                    shutil.copy2(path, path + ".broken-" + _t.strftime("%Y%m%d-%H%M%S"))
+                    _cp(path, path + ".broken-" + _t.strftime("%Y%m%d-%H%M%S"))
                 except Exception:
                     pass
                 continue
