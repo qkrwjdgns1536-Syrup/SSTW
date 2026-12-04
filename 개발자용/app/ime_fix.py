@@ -57,6 +57,77 @@ import tkinter as tk
 # -- Win32 상수 (SDK imm.h) --------------------------------------------------
 ISC_SHOWUICOMPOSITIONWINDOW = 0x80000000   # 조합창 (흰 상자)
 ISC_SHOWUIGUIDELINE = 0x40000000           # 안내창
+# -- [v2.12.2] 콜백 안전: Tk 작업 지연 실행 ---------------------------------
+# 윈도 프로시저(콜백) 안에서 Tk 를 호출하면 Tk 가 이벤트를 처리하던 중첩 상태와
+# GIL 이 충돌해 "PyEval_RestoreThread" 치명 오류로 프로세스가 죽는다 (사용자: 한글
+# 입력하면 강제종료). 콜백은 순수 ctypes 만 쓰고 Tk 작업은 아래 큐로 넘긴다.
+_PENDING = []
+_PEND_ARMED = [False]
+
+def _drain_pending(_ptr=None):
+    _PEND_ARMED[0] = False
+    items = list(_PENDING)
+    del _PENDING[:len(items)]
+    for comp, hwnd, msg, wp, lp, uid, ref, pre in items:
+        try:
+            comp._proc(hwnd, msg, wp, lp, uid, ref, _direct=True, _preread=pre)
+        except Exception as ex:
+            _dlog("defer-error", hwnd, repr(ex))
+    return 0
+
+_RUNNER_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(_drain_pending)
+
+def _schedule_pending():
+    if _PEND_ARMED[0]:
+        return
+    _PEND_ARMED[0] = True
+    try:
+        ctypes.pythonapi.Py_AddPendingCall(ctypes.cast(_RUNNER_CB, ctypes.c_void_p), None)
+    except Exception:
+        _PEND_ARMED[0] = False
+
+# -- [v2.12.2] Tcl C 직접 호출 — 콜백 안에서 'focus' 를 안전하게 물어보기 위함 --
+# Tkinter 의 tk.call 은 GIL 을 품다가 다시 잡는 과정에서 콜백과 충돌해 프로세스가
+# 죽지만, Tcl C API 는 그냥 C 함수 호출이라 안전하다.
+_TCL_DLL = None
+_INTERP_ADDR = None
+
+def _init_tcl(widget):
+    global _TCL_DLL, _INTERP_ADDR
+    try:
+        _INTERP_ADDR = int(widget.tk.interpaddr())
+    except Exception:
+        _INTERP_ADDR = None
+    if _TCL_DLL is None:
+        k32 = ctypes.windll.kernel32
+        for name in ("tcl90t.dll", "tcl90.dll", "tcl86t.dll", "tcl86.dll"):
+            h = k32.GetModuleHandleW(name)
+            if h:
+                dll = ctypes.WinDLL(name)
+                try:
+                    dll.Tcl_EvalEx.argtypes = (ctypes.c_void_p, ctypes.c_char_p,
+                                               ctypes.c_int, ctypes.c_int)
+                    dll.Tcl_EvalEx.restype = ctypes.c_int
+                    dll.Tcl_GetStringResult.argtypes = (ctypes.c_void_p,)
+                    dll.Tcl_GetStringResult.restype = ctypes.c_char_p
+                    _TCL_DLL = dll
+                except Exception:
+                    pass
+                break
+
+def _tcl(script):
+    """Tcl 명령 실행 → 결과 문자열 (실패 시 ""). 콜백에서 안전."""
+    if not (_TCL_DLL and _INTERP_ADDR):
+        return ""
+    try:
+        ip = ctypes.c_void_p(_INTERP_ADDR)
+        if _TCL_DLL.Tcl_EvalEx(ip, script.encode("utf-8"), -1, 0) != 0:
+            return ""
+        r = _TCL_DLL.Tcl_GetStringResult(ip)
+        return r.decode("utf-8", "replace") if r else ""
+    except Exception:
+        return ""
+
 GCS_COMPSTR = 0x0008
 GCS_RESULTSTR = 0x0800
 WM_IME_SETCONTEXT = 0x0281
@@ -166,14 +237,23 @@ class _WindowHook:
         _HOOKS.pop(self.hwnd, None)
 
     def focused(self):
-        """Tk 포커스를 가진 위젯의 조합기 (없으면 None)."""
-        try:
-            path = str(self.toplevel.tk.call("focus"))
-        except Exception:
-            return None
-        comp = self.composers.get(path)
+        """Tk 포커스를 가진 위젯의 조합기 (없으면 None).
+        [v2.12.2] tk.call 대신 <<FocusIn>> 캐시를 쓴다 — 콜백에서 Tk 호출 금지."""
+        path = _tcl("focus")
+        if not path:
+            # 폴백: Tcl C 호출이 못 쓰는 환경(테스트 스텁 등) — 실 콜백에선 _tcl 이 성공해
+            # 여기 오지 않는다 (Tk 재진입 위험은 그때뿐)
+            try:
+                path = str(self.toplevel.tk.call("focus"))
+            except Exception:
+                path = None
+        path = path or getattr(self, "_focus_path", None)
+        comp = self.composers.get(path) if path else None
         if comp is not None and comp._alive():
             return comp
+        if not path and len(self.composers) == 1:
+            comp = next(iter(self.composers.values()))   # 포커스 확인 불가 시 안전 폴백
+            return comp if comp._alive() else None
         return None
 
     def _proc(self, hwnd, msg, wp, lp, uid, ref):
@@ -186,9 +266,23 @@ class _WindowHook:
                 comp = self.active if msg != WM_IME_STARTCOMPOSITION else None
                 if comp is None or not comp._alive():
                     comp = self.focused()
+                # [v2.12.2] active 수명주기는 포커스 조회 성공과 무관하게 유지 —
+                # END 에서 반드시 비워야 다음 조합이 새지 않는다 (테스트 발견)
+                if msg == WM_IME_ENDCOMPOSITION:
+                    self.active = None
+                elif comp is not None:
+                    self.active = comp
                 if comp is not None:
-                    self.active = comp if msg != WM_IME_ENDCOMPOSITION else None
-                    comp._proc(hwnd, msg, wp, lp, uid, ref, _direct=True)
+                    # [v2.12.2] 여기서는 순수 ctypes 만 — 문자열을 '지금' 판독해 두고
+                    # Tk 작업(글자 삽입 등)은 큐로 넘겨 루프 바깥에서 실행한다.
+                    pre = None
+                    if msg == WM_IME_COMPOSITION:
+                        try:
+                            pre = comp._preread_ime(hwnd, int(lp) & 0xFFFFFFFF)
+                        except Exception:
+                            pre = None
+                    _PENDING.append((comp, hwnd, msg, wp, lp, uid, ref, pre))
+                    _schedule_pending()
                     return 0      # 기본 처리(→ IME 흰 조합창)로 절대 넘기지 않는다
         except Exception as ex:
             _dlog("hook-error", hwnd, repr(ex))
@@ -273,6 +367,16 @@ class ImeComposer:
                 h.composers[path] = self
                 if h not in self._hooks:
                     self._hooks.append(h)
+                # [v2.12.2] 포커스 추적 — 콜백에서 tk.call("focus") 를 쓰지 않기 위함
+                try:
+                    self.widget.bind("<<FocusIn>>",
+                                     lambda e, p=path, hh=h: setattr(hh, "_focus_path", p)
+                                     or setattr(hh, "_focus_seen", True), add="+")
+                    self.widget.bind("<<FocusOut>>",
+                                     lambda e, hh=h: setattr(hh, "_focus_path", None)
+                                     or setattr(hh, "_focus_seen", True), add="+")
+                except Exception:
+                    pass
 
     def _on_destroy(self, e=None):
         if e is not None and getattr(e, "widget", self.widget) is not self.widget:
@@ -290,7 +394,7 @@ class ImeComposer:
             _LIVE.remove(self)
 
     # -- 창 프로시저 (훅이 포커스 위젯에 맞춰 호출) -------------------------
-    def _proc(self, hwnd, msg, wp, lp, uid=0, ref=0, _direct=False):
+    def _proc(self, hwnd, msg, wp, lp, uid=0, ref=0, _direct=False, _preread=None):
         """WM_IME_* 처리 — START/COMPOSITION/END 는 항상 0 (기본 처리로 넘기지 않음).
 
         Tk 8.6 TkWinChildProc 는 GCS_RESULTSTR 없는 WM_IME_COMPOSITION 을
@@ -312,7 +416,10 @@ class ImeComposer:
                 self._place_candidate(hwnd)
                 return 0
             elif msg == WM_IME_COMPOSITION:
-                self.handle_composition(int(lp) & 0xFFFFFFFF)
+                _rd = None
+                if _preread is not None:
+                    _rd = lambda k: (_preread or {}).get(k, "")
+                self.handle_composition(int(lp) & 0xFFFFFFFF, read=_rd)
                 self._offscreen(hwnd)
                 self._place_candidate(hwnd)
                 return 0              # 조합 중이든 확정이든 기본 처리로 넘기지 않는다
@@ -327,6 +434,19 @@ class ImeComposer:
         if _direct:
             return 0
         return _DefSubclassProc(hwnd, msg, wp, lp)
+
+    def _preread_ime(self, hwnd, flags):
+        """GCS_RESULTSTR/GCS_COMPSTR 문자열을 '지금' 읽어 둔다 (순수 ctypes).
+        확정 문자열은 메시지 처리가 끝나면 IME 가 정리하므로 사전 판독이 안전하다."""
+        out = {}
+        try:
+            self._imm_hwnd = hwnd
+            for flag in (GCS_RESULTSTR, GCS_COMPSTR):
+                if flags & flag:
+                    out[flag] = self._read(flag)   # 순수 ctypes (Tk 무관)
+        except Exception:
+            pass
+        return out
 
     def handle_composition(self, flags, read=None):
         """WM_IME_COMPOSITION 처리. 확정 글자를 직접 넣었으면 True.
@@ -581,6 +701,7 @@ class ImeComposer:
 def install(widget, bg=None, fg=None, font=None):
     """위젯에 설치 — 흰 조합창 제거 + 인라인 조합. 실패해도 입력은 항상 안전."""
     try:
+        _init_tcl(widget)
         return ImeComposer(widget, bg, fg, font)
     except Exception:
         _dlog("install-exception", 0)
