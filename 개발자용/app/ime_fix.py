@@ -12,6 +12,9 @@ IME 의 흰 조합창, 위치는 Tk_SetCaretPos 가 커서 옆으로)가 그대�
 → 이제 Toplevel 창(+ 래퍼 창)에 설치하고, 메시지가 오면 Tk 포커스를 가진 글자 칸의
   조합기로 전달한다. 조합기가 없는 칸(설정창 일반 입력칸 등)은 예전 그대로 동작.
 
+(v2.12.4) 한글 입력 시 강제종료 해결 — 창 프로시저 안에서 tkinter 를 부르면 파이썬이
+즉사한다. 편집은 Tcl C API 직접 호출로만 한다. 자세한 설명은 _RawTcl 위 주석 참고.
+
 (이하 v2.12 기록)
 
 [v2.12 근본 원인] Tk 8.6 TkWinChildProc 는 GCS_RESULTSTR 가 없는 WM_IME_COMPOSITION 을
@@ -57,76 +60,198 @@ import tkinter as tk
 # -- Win32 상수 (SDK imm.h) --------------------------------------------------
 ISC_SHOWUICOMPOSITIONWINDOW = 0x80000000   # 조합창 (흰 상자)
 ISC_SHOWUIGUIDELINE = 0x40000000           # 안내창
-# -- [v2.12.2] 콜백 안전: Tk 작업 지연 실행 ---------------------------------
-# 윈도 프로시저(콜백) 안에서 Tk 를 호출하면 Tk 가 이벤트를 처리하던 중첩 상태와
-# GIL 이 충돌해 "PyEval_RestoreThread" 치명 오류로 프로세스가 죽는다 (사용자: 한글
-# 입력하면 강제종료). 콜백은 순수 ctypes 만 쓰고 Tk 작업은 아래 큐로 넘긴다.
-_PENDING = []
-_PEND_ARMED = [False]
+# -- [v2.12.4] 창 프로시저 안에서는 tkinter 를 절대 부르지 않는다 ---------------
+# 창 프로시저(ctypes 콜백)는 Tk 가 이벤트를 처리하는 '도중'에 불린다. 이때 tkinter 를
+# 부르면 _tkinter 의 ENTER_TCL/LEAVE_TCL 이 바깥 mainloop 가 기억해 둔 스레드 상태
+# (tcl_tstate)를 지워 버리고, 바깥으로 돌아가는 순간
+#   "Fatal Python error: PyEval_RestoreThread ... GIL is released"
+# 로 프로세스가 즉사한다 (= 한글 입력하면 강제종료).
+# v2.12.2 의 Py_AddPendingCall 지연은 해결이 아니다 — 지연 작업은 '다음 바이트코드'
+# 에서 실행되는데, 메모 창의 모든 메시지가 이 파이썬 창 프로시저를 거치므로 거의 항상
+# 다음 콜백 안에서 실행되어 똑같이 죽는다 (Linux 재현으로 확인).
+# 해결: 글자 칸 편집은 미리 정의한 Tcl 프로시저를 Tcl C API(Tcl_EvalEx)로 직접 호출.
+# tkinter 를 거치지 않으므로 파이썬 스레드 상태를 건드리지 않는다.
+# 문자열은 Tcl 변수로 넘겨(Tcl_SetVar2) 인용·특수문자 문제도 없다.
 
-def _drain_pending(_ptr=None):
-    _PEND_ARMED[0] = False
-    items = list(_PENDING)
-    del _PENDING[:len(items)]
-    for comp, hwnd, msg, wp, lp, uid, ref, pre in items:
+_TCL_PROCS = r"""
+namespace eval ::sstw_ime { variable a; array set a {} }
+proc ::sstw_ime::alive {w} { winfo exists $w }
+proc ::sstw_ime::focus {} { ::focus }   ;# 같은 이름 재귀 방지
+proc ::sstw_ime::undo_off {w} {
+    if {[winfo class $w] ne "Text"} { return "" }
+    set u [$w cget -undo]; $w configure -undo 0; return $u
+}
+proc ::sstw_ime::undo_on {w u} { if {$u ne ""} { $w configure -undo $u } }
+proc ::sstw_ime::begin {w} {
+    if {[winfo class $w] eq "Text"} {
+        catch {$w delete sel.first sel.last}
+    } elseif {[$w selection present]} {
+        $w delete sel.first sel.last
+    }
+    return ""
+}
+proc ::sstw_ime::show {w start n s} {
+    set u [undo_off $w]
+    set len [string length $s]
+    if {[winfo class $w] eq "Text"} {
+        if {$n > 0} {
+            $w delete ime_anchor "ime_anchor + $n chars"
+        } else {
+            $w mark set ime_anchor insert
+            $w mark gravity ime_anchor left
+        }
+        if {$len} {
+            $w insert ime_anchor $s ime_comp
+            $w mark set insert "ime_anchor + $len chars"
+        } else {
+            $w mark set insert ime_anchor
+        }
+        $w see insert
+        set start 0
+    } else {
+        if {$n > 0} {
+            $w delete $start [expr {$start + $n}]
+        } else {
+            set start [$w index insert]
+        }
+        if {$len} { $w insert $start $s }
+        $w icursor [expr {$start + $len}]
+    }
+    undo_on $w $u
+    return [list $start $len]
+}
+proc ::sstw_ime::remove {w start n} {
+    if {$n <= 0} { return "" }
+    set u [undo_off $w]
+    if {[winfo class $w] eq "Text"} {
+        $w delete ime_anchor "ime_anchor + $n chars"
+        $w mark set insert ime_anchor
+    } else {
+        $w delete $start [expr {$start + $n}]
+        $w icursor $start
+    }
+    undo_on $w $u
+    return ""
+}
+proc ::sstw_ime::commit {w n} {
+    if {$n <= 0 || [winfo class $w] ne "Text"} { return "" }
+    set s [$w get ime_anchor "ime_anchor + $n chars"]
+    set u [undo_off $w]
+    $w delete ime_anchor "ime_anchor + $n chars"
+    undo_on $w $u
+    $w insert ime_anchor $s
+    return ""
+}
+proc ::sstw_ime::insert {w s} {
+    $w insert insert $s
+    if {[winfo class $w] eq "Text"} { $w see insert }
+    return ""
+}
+proc ::sstw_ime::caret {w top} {
+    set b [$w bbox insert]
+    if {$b eq ""} { return "" }
+    lassign $b x y bw h
+    list [expr {$x + [winfo rootx $w] - [winfo rootx $top]}] \
+         [expr {$y + [winfo rooty $w] - [winfo rooty $top]}] $h
+}
+"""
+
+
+class _RawTcl:
+    """Tcl C API 직접 호출 (tkinter 를 거치지 않음 → 창 프로시저 안에서도 안전)."""
+
+    TCL_GLOBAL_ONLY = 1
+    TCL_EVAL_GLOBAL = 0x20000
+
+    def __init__(self):
+        self.dll = None
+        self.interp = None
+
+    def ok(self):
+        return self.dll is not None and self.interp is not None
+
+    @staticmethod
+    def _find_dll():
+        names = ("tcl86t.dll", "tcl86.dll", "tcl90.dll", "tcl90t.dll", "tcl9tcl90.dll")
         try:
-            comp._proc(hwnd, msg, wp, lp, uid, ref, _direct=True, _preread=pre)
+            k32 = ctypes.windll.kernel32
+            k32.GetModuleHandleW.restype = ctypes.c_void_p
+            for n in names:
+                if k32.GetModuleHandleW(n):
+                    return ctypes.CDLL(n)          # Tcl API 는 cdecl
+        except Exception:
+            pass
+        for n in ("libtcl8.6.so", "libtcl9.0.so", "libtcl8.6.dylib"):   # 테스트(Linux)용
+            try:
+                return ctypes.CDLL(n)
+            except OSError:
+                continue
+        return None
+
+    def init(self, widget):
+        """설치 시(일반 파이썬 문맥) 한 번 — 이때는 tkinter 사용이 안전하다."""
+        if self.ok():
+            return True
+        try:
+            dll = self._find_dll()
+            if dll is None:
+                return False
+            vp, cp = ctypes.c_void_p, ctypes.c_char_p
+            dll.Tcl_EvalEx.argtypes = (vp, cp, ctypes.c_int, ctypes.c_int)
+            dll.Tcl_EvalEx.restype = ctypes.c_int
+            dll.Tcl_GetStringResult.argtypes = (vp,)
+            dll.Tcl_GetStringResult.restype = cp
+            dll.Tcl_SetVar2.argtypes = (vp, cp, cp, cp, ctypes.c_int)
+            dll.Tcl_SetVar2.restype = cp
+            dll.Tcl_SaveInterpState.argtypes = (vp, ctypes.c_int)
+            dll.Tcl_SaveInterpState.restype = vp
+            dll.Tcl_RestoreInterpState.argtypes = (vp, vp)
+            dll.Tcl_RestoreInterpState.restype = ctypes.c_int
+            widget.tk.eval(_TCL_PROCS)                     # 프로시저 정의 (설치 시 1회)
+            self.interp = ctypes.c_void_p(int(widget.tk.interpaddr()))
+            self.dll = dll
+            # 자체 점검 — 직접 호출 경로가 실제로 동작해야만 훅을 건다
+            if self.call("alive", str(widget)) != "1":
+                self.dll = self.interp = None
+                return False
+            return True
         except Exception as ex:
-            _dlog("defer-error", hwnd, repr(ex))
-    return 0
+            _dlog("rawtcl-init-fail", 0, repr(ex))
+            self.dll = self.interp = None
+            return False
 
-_RUNNER_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)(_drain_pending)
+    def call(self, proc, *args):
+        """::sstw_ime::<proc> 실행 → 결과 문자열 (오류면 None).
+        인자는 Tcl 배열 변수로 넘기고, 바깥 Tcl 명령의 결과 상태는 저장·복원한다."""
+        if not self.ok():
+            return None
+        dll, ip = self.dll, self.interp
+        state = dll.Tcl_SaveInterpState(ip, 0)
+        try:
+            refs = []
+            for i, v in enumerate(args):
+                dll.Tcl_SetVar2(ip, b"::sstw_ime::a", str(i).encode(),
+                                str(v).encode("utf-8"), self.TCL_GLOBAL_ONLY)
+                refs.append("$::sstw_ime::a(%d)" % i)
+            script = ("::sstw_ime::%s %s" % (proc, " ".join(refs))).encode()
+            code = dll.Tcl_EvalEx(ip, script, -1, self.TCL_EVAL_GLOBAL)
+            r = dll.Tcl_GetStringResult(ip)
+            res = r.decode("utf-8", "replace") if r is not None else ""
+            if code != 0:
+                _dlog("rawtcl-error", 0, "%s: %s" % (proc, res))
+                return None
+            return res
+        except Exception as ex:
+            _dlog("rawtcl-exc", 0, repr(ex))
+            return None
+        finally:
+            try:
+                dll.Tcl_RestoreInterpState(ip, state)
+            except Exception:
+                pass
 
-def _schedule_pending():
-    if _PEND_ARMED[0]:
-        return
-    _PEND_ARMED[0] = True
-    try:
-        ctypes.pythonapi.Py_AddPendingCall(ctypes.cast(_RUNNER_CB, ctypes.c_void_p), None)
-    except Exception:
-        _PEND_ARMED[0] = False
 
-# -- [v2.12.2] Tcl C 직접 호출 — 콜백 안에서 'focus' 를 안전하게 물어보기 위함 --
-# Tkinter 의 tk.call 은 GIL 을 품다가 다시 잡는 과정에서 콜백과 충돌해 프로세스가
-# 죽지만, Tcl C API 는 그냥 C 함수 호출이라 안전하다.
-_TCL_DLL = None
-_INTERP_ADDR = None
-
-def _init_tcl(widget):
-    global _TCL_DLL, _INTERP_ADDR
-    try:
-        _INTERP_ADDR = int(widget.tk.interpaddr())
-    except Exception:
-        _INTERP_ADDR = None
-    if _TCL_DLL is None:
-        k32 = ctypes.windll.kernel32
-        for name in ("tcl90t.dll", "tcl90.dll", "tcl86t.dll", "tcl86.dll"):
-            h = k32.GetModuleHandleW(name)
-            if h:
-                dll = ctypes.WinDLL(name)
-                try:
-                    dll.Tcl_EvalEx.argtypes = (ctypes.c_void_p, ctypes.c_char_p,
-                                               ctypes.c_int, ctypes.c_int)
-                    dll.Tcl_EvalEx.restype = ctypes.c_int
-                    dll.Tcl_GetStringResult.argtypes = (ctypes.c_void_p,)
-                    dll.Tcl_GetStringResult.restype = ctypes.c_char_p
-                    _TCL_DLL = dll
-                except Exception:
-                    pass
-                break
-
-def _tcl(script):
-    """Tcl 명령 실행 → 결과 문자열 (실패 시 ""). 콜백에서 안전."""
-    if not (_TCL_DLL and _INTERP_ADDR):
-        return ""
-    try:
-        ip = ctypes.c_void_p(_INTERP_ADDR)
-        if _TCL_DLL.Tcl_EvalEx(ip, script.encode("utf-8"), -1, 0) != 0:
-            return ""
-        r = _TCL_DLL.Tcl_GetStringResult(ip)
-        return r.decode("utf-8", "replace") if r else ""
-    except Exception:
-        return ""
+_RAW = _RawTcl()
 
 GCS_COMPSTR = 0x0008
 GCS_RESULTSTR = 0x0800
@@ -216,11 +341,13 @@ _IME_MSGS = (WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION)
 
 class _WindowHook:
     """Toplevel(또는 그 래퍼) 창 하나에 거는 서브클래스.
-    WM_IME_* 가 오면 지금 Tk 포커스를 가진 글자 칸의 조합기로 넘긴다."""
+    WM_IME_* 가 오면 지금 Tk 포커스를 가진 글자 칸의 조합기로 넘긴다.
+
+    ※ 이 클래스의 _proc 와 그 아래에서 불리는 모든 코드는 tkinter 를 쓰지 않는다
+      (순수 파이썬 + Win32 ctypes + _RAW Tcl C API 만). 이유는 _RawTcl 위 설명 참고."""
 
     def __init__(self, hwnd, toplevel):
         self.hwnd = hwnd
-        self.toplevel = toplevel
         self.composers = {}       # 위젯 경로 → ImeComposer
         self.active = None        # 조합 중인 조합기 (START~END 동안 고정)
         self._cb = SUBCLASSPROC(self._proc)
@@ -237,23 +364,11 @@ class _WindowHook:
         _HOOKS.pop(self.hwnd, None)
 
     def focused(self):
-        """Tk 포커스를 가진 위젯의 조합기 (없으면 None).
-        [v2.12.2] tk.call 대신 <<FocusIn>> 캐시를 쓴다 — 콜백에서 Tk 호출 금지."""
-        path = _tcl("focus")
-        if not path:
-            # 폴백: Tcl C 호출이 못 쓰는 환경(테스트 스텁 등) — 실 콜백에선 _tcl 이 성공해
-            # 여기 오지 않는다 (Tk 재진입 위험은 그때뿐)
-            try:
-                path = str(self.toplevel.tk.call("focus"))
-            except Exception:
-                path = None
-        path = path or getattr(self, "_focus_path", None)
+        """Tk 포커스를 가진 위젯의 조합기 (없으면 None) — Tcl C API 로 조회."""
+        path = _RAW.call("focus")
         comp = self.composers.get(path) if path else None
         if comp is not None and comp._alive():
             return comp
-        if not path and len(self.composers) == 1:
-            comp = next(iter(self.composers.values()))   # 포커스 확인 불가 시 안전 폴백
-            return comp if comp._alive() else None
         return None
 
     def _proc(self, hwnd, msg, wp, lp, uid, ref):
@@ -266,27 +381,13 @@ class _WindowHook:
                 comp = self.active if msg != WM_IME_STARTCOMPOSITION else None
                 if comp is None or not comp._alive():
                     comp = self.focused()
-                # [v2.12.2] active 수명주기는 포커스 조회 성공과 무관하게 유지 —
-                # END 에서 반드시 비워야 다음 조합이 새지 않는다 (테스트 발견)
-                if msg == WM_IME_ENDCOMPOSITION:
-                    self.active = None
-                elif comp is not None:
-                    self.active = comp
+                self.active = None if msg == WM_IME_ENDCOMPOSITION else comp
                 if comp is not None:
-                    # [v2.12.2] 여기서는 순수 ctypes 만 — 문자열을 '지금' 판독해 두고
-                    # Tk 작업(글자 삽입 등)은 큐로 넘겨 루프 바깥에서 실행한다.
-                    pre = None
-                    if msg == WM_IME_COMPOSITION:
-                        try:
-                            pre = comp._preread_ime(hwnd, int(lp) & 0xFFFFFFFF)
-                        except Exception:
-                            pre = None
-                    _PENDING.append((comp, hwnd, msg, wp, lp, uid, ref, pre))
-                    _schedule_pending()
+                    comp._proc(hwnd, msg, wp, lp, uid, ref, _direct=True)
                     return 0      # 기본 처리(→ IME 흰 조합창)로 절대 넘기지 않는다
         except Exception as ex:
             _dlog("hook-error", hwnd, repr(ex))
-            if msg in _IME_MSGS and self.active is not None:
+            if msg in _IME_MSGS:
                 return 0
         return _DefSubclassProc(hwnd, msg, wp, lp)
 
@@ -308,18 +409,21 @@ def _hook_for(hwnd, toplevel):
 
 
 class ImeComposer:
-    """위젯(Text 또는 Entry)마다 하나. 흰 조합창 없이 인라인으로 조합한다."""
+    """위젯(Text 또는 Entry)마다 하나. 흰 조합창 없이 인라인으로 조합한다.
+    편집은 전부 _RAW(Tcl C API) 로 — 창 프로시저 안에서 불려도 안전."""
 
     def __init__(self, widget, bg=None, fg=None, font=None):
         self.widget = widget
+        self.path = str(widget)
         self.is_text = isinstance(widget, tk.Text)
         self._comp_len = 0          # 지금 위젯 안에 들어 있는 조합 글자 수
         self._comp_start = 0        # Entry: 조합 시작 인덱스
         self._hooks = []
         try:
             self.top = widget.winfo_toplevel()
+            self.top_path = str(self.top)
         except Exception:
-            self.top = None
+            self.top, self.top_path = None, ""
         try:
             # IME 문맥을 읽고 쓸 창 = 실제로 포커스를 받는 Toplevel 창
             self.hwnd = int(self.top.winfo_id()) if self.top is not None else 0
@@ -335,14 +439,14 @@ class ImeComposer:
             widget.bind("<Destroy>", self._on_destroy, add="+")
             # 래퍼 창은 화면에 처음 뜰 때 만들어진다 — 포커스를 받을 때 확인해 설치
             widget.bind("<FocusIn>", lambda e: self._install(), add="+")
-            # [v2.12] 포커스가 떠날 때 조합 중 글자를 '지우지' 않고 확정한다.
+            # 포커스가 떠날 때 조합 중 글자를 '지우지' 않고 확정한다.
             widget.bind("<FocusOut>", lambda e: self.commit_comp(), add="+")
         except Exception:
             pass
         widget._ime_composer = self     # 위젯이 살아 있는 동안 참조 유지
         _LIVE.append(self)
 
-    # -- 설치 / 해제 -------------------------------------------------------
+    # -- 설치 / 해제 (일반 파이썬 문맥 — tkinter 사용 가능) -----------------
     def _target_hwnds(self):
         out = []
         if self.top is None:
@@ -360,31 +464,21 @@ class ImeComposer:
         return out
 
     def _install(self):
-        path = str(self.widget)
+        if not _RAW.ok():
+            return          # 안전한 편집 경로가 없으면 훅을 걸지 않는다 (기본 입력 유지)
         for hwnd in self._target_hwnds():
             h = _hook_for(hwnd, self.top)
             if h is not None:
-                h.composers[path] = self
+                h.composers[self.path] = self
                 if h not in self._hooks:
                     self._hooks.append(h)
-                # [v2.12.2] 포커스 추적 — 콜백에서 tk.call("focus") 를 쓰지 않기 위함
-                try:
-                    self.widget.bind("<<FocusIn>>",
-                                     lambda e, p=path, hh=h: setattr(hh, "_focus_path", p)
-                                     or setattr(hh, "_focus_seen", True), add="+")
-                    self.widget.bind("<<FocusOut>>",
-                                     lambda e, hh=h: setattr(hh, "_focus_path", None)
-                                     or setattr(hh, "_focus_seen", True), add="+")
-                except Exception:
-                    pass
 
     def _on_destroy(self, e=None):
         if e is not None and getattr(e, "widget", self.widget) is not self.widget:
             return
-        path = str(self.widget)
         for h in list(self._hooks):
-            if h.composers.get(path) is self:
-                del h.composers[path]
+            if h.composers.get(self.path) is self:
+                del h.composers[self.path]
             if h.active is self:
                 h.active = None
             if not h.composers:
@@ -393,8 +487,8 @@ class ImeComposer:
         if self in _LIVE:
             _LIVE.remove(self)
 
-    # -- 창 프로시저 (훅이 포커스 위젯에 맞춰 호출) -------------------------
-    def _proc(self, hwnd, msg, wp, lp, uid=0, ref=0, _direct=False, _preread=None):
+    # -- 창 프로시저 처리 (여기부터 아래는 tkinter 금지) -------------------
+    def _proc(self, hwnd, msg, wp, lp, uid=0, ref=0, _direct=False):
         """WM_IME_* 처리 — START/COMPOSITION/END 는 항상 0 (기본 처리로 넘기지 않음).
 
         Tk 8.6 TkWinChildProc 는 GCS_RESULTSTR 없는 WM_IME_COMPOSITION 을
@@ -405,7 +499,6 @@ class ImeComposer:
         self._imm_hwnd = hwnd
         try:
             if msg == WM_IME_SETCONTEXT:
-                # 조합창·안내창만 숨기고 후보창(한자 목록)은 남긴다
                 _dlog("SETCONTEXT", hwnd, hex(int(lp) & 0xFFFFFFFF))
                 lp = int(lp) & ~(ISC_SHOWUICOMPOSITIONWINDOW | ISC_SHOWUIGUIDELINE)
             elif msg == WM_IME_STARTCOMPOSITION:
@@ -416,13 +509,10 @@ class ImeComposer:
                 self._place_candidate(hwnd)
                 return 0
             elif msg == WM_IME_COMPOSITION:
-                _rd = None
-                if _preread is not None:
-                    _rd = lambda k: (_preread or {}).get(k, "")
-                self.handle_composition(int(lp) & 0xFFFFFFFF, read=_rd)
+                self.handle_composition(int(lp) & 0xFFFFFFFF)
                 self._offscreen(hwnd)
                 self._place_candidate(hwnd)
-                return 0              # 조합 중이든 확정이든 기본 처리로 넘기지 않는다
+                return 0
             elif msg == WM_IME_ENDCOMPOSITION:
                 _dlog("END", hwnd)
                 self._remove_comp()
@@ -434,19 +524,6 @@ class ImeComposer:
         if _direct:
             return 0
         return _DefSubclassProc(hwnd, msg, wp, lp)
-
-    def _preread_ime(self, hwnd, flags):
-        """GCS_RESULTSTR/GCS_COMPSTR 문자열을 '지금' 읽어 둔다 (순수 ctypes).
-        확정 문자열은 메시지 처리가 끝나면 IME 가 정리하므로 사전 판독이 안전하다."""
-        out = {}
-        try:
-            self._imm_hwnd = hwnd
-            for flag in (GCS_RESULTSTR, GCS_COMPSTR):
-                if flags & flag:
-                    out[flag] = self._read(flag)   # 순수 ctypes (Tk 무관)
-        except Exception:
-            pass
-        return out
 
     def handle_composition(self, flags, read=None):
         """WM_IME_COMPOSITION 처리. 확정 글자를 직접 넣었으면 True.
@@ -464,11 +541,10 @@ class ImeComposer:
             self._show_comp(read(GCS_COMPSTR))
         elif flags == 0:
             # lParam 0 = 조합 취소(백스페이스로 마지막 자모 삭제 등) — 남은 조합 글자 정리
-            # (커서 이동 등 다른 플래그만 온 경우는 그대로 둔다)
             self._remove_comp()
         return handled
 
-    # -- IME 창 위치 -------------------------------------------------------
+    # -- IME 창 위치 (Win32 만) ---------------------------------------------
     def _offscreen(self, hwnd):
         """조합창을 화면 밖으로 (SETCONTEXT 비트가 무시되는 IME 대비)."""
         try:
@@ -509,20 +585,12 @@ class ImeComposer:
 
     def _caret(self):
         """커서 위치 (x, y, 높이) — Toplevel 창 기준 클라이언트 좌표."""
+        r = _RAW.call("caret", self.path, self.top_path)
         try:
-            bbox = self.widget.bbox("insert")
+            x, y, h = (int(float(v)) for v in r.split())
+            return x, y, h
         except Exception:
             return None
-        if not bbox:
-            return None
-        x, y, _w, h = bbox
-        # bbox 는 글자 칸 기준 — IME 창 좌표는 메시지를 받는 Toplevel 창 기준이다
-        try:
-            x += self.widget.winfo_rootx() - self.top.winfo_rootx()
-            y += self.widget.winfo_rooty() - self.top.winfo_rooty()
-        except Exception:
-            pass
-        return int(x), int(y), int(h)
 
     def _read(self, kind):
         try:
@@ -542,132 +610,51 @@ class ImeComposer:
         except Exception:
             return ""
 
-    # -- 위젯 편집 (Text / Entry 공통 인터페이스) --------------------------
+    # -- 위젯 편집 (전부 Tcl C API) -----------------------------------------
     def _alive(self):
-        try:
-            return bool(self.widget.winfo_exists())
-        except Exception:
-            return False
+        return _RAW.call("alive", self.path) == "1"
 
     def _begin(self):
         """조합 시작 — 선택 영역이 있으면 지우고 그 자리에서 시작 (일반 타자와 동일)."""
-        if not self._alive():
-            return
-        w = self.widget
-        try:
-            if self.is_text:
-                w.delete("sel.first", "sel.last")
-            elif w.selection_present():
-                w.delete("sel.first", "sel.last")
-        except tk.TclError:
-            pass
-
-    def _undo_off(self):
-        """Text 실행 취소 기록을 잠시 끈다 — 조합 중 글자는 기록하지 않는다."""
-        if not self.is_text:
-            return None
-        try:
-            prev = self.widget.cget("undo")
-            self.widget.configure(undo=False)
-            return prev
-        except tk.TclError:
-            return None
-
-    def _undo_restore(self, prev):
-        if prev is None:
-            return
-        try:
-            self.widget.configure(undo=prev)
-        except tk.TclError:
-            pass
+        if self._alive():
+            _RAW.call("begin", self.path)
 
     def _show_comp(self, s):
         """조합 중 글자를 위젯 안에 인라인으로 (빈 문자열이면 제거)."""
-        if not self._alive():
-            return
         if not s and not self._comp_len:
             return
-        w = self.widget
-        prev = self._undo_off()
-        try:
-            if self.is_text:
-                if self._comp_len:
-                    w.delete(ANCHOR, f"{ANCHOR}+{self._comp_len}c")
-                else:
-                    w.mark_set(ANCHOR, "insert")
-                    w.mark_gravity(ANCHOR, "left")
-                self._comp_len = 0
-                if s:
-                    w.insert(ANCHOR, s, (COMP_TAG,))
-                    self._comp_len = len(s)
-                    w.mark_set("insert", f"{ANCHOR}+{len(s)}c")
-                else:
-                    w.mark_set("insert", ANCHOR)
-                w.see("insert")
-            else:
-                if self._comp_len:
-                    w.delete(self._comp_start, self._comp_start + self._comp_len)
-                else:
-                    self._comp_start = int(w.index("insert"))
-                self._comp_len = 0
-                if s:
-                    w.insert(self._comp_start, s)
-                    self._comp_len = len(s)
-                w.icursor(self._comp_start + self._comp_len)
-        except Exception as ex:
-            _dlog("show-comp-error", self.hwnd, repr(ex))
+        if not self._alive():
             self._comp_len = 0
-        finally:
-            self._undo_restore(prev)
+            return
+        r = _RAW.call("show", self.path, self._comp_start, self._comp_len, s)
+        try:
+            start, ln = (int(v) for v in r.split())
+            self._comp_start, self._comp_len = start, ln
+        except Exception:
+            _dlog("show-comp-error", self.hwnd, repr(r))
+            self._comp_len = 0
 
     def _remove_comp(self):
         """인라인 조합 글자 제거 + 커서를 조합 시작점으로."""
-        if not self._comp_len or not self._alive():
-            self._comp_len = 0
-            return
-        w = self.widget
-        prev = self._undo_off()
-        try:
-            if self.is_text:
-                w.delete(ANCHOR, f"{ANCHOR}+{self._comp_len}c")
-                w.mark_set("insert", ANCHOR)
-            else:
-                w.delete(self._comp_start, self._comp_start + self._comp_len)
-                w.icursor(self._comp_start)
-        except Exception as ex:
-            _dlog("remove-comp-error", self.hwnd, repr(ex))
-        finally:
-            self._comp_len = 0
-            self._undo_restore(prev)
+        if self._comp_len and self._alive():
+            _RAW.call("remove", self.path, self._comp_start, self._comp_len)
+        self._comp_len = 0
 
     def commit_comp(self):
         """조합 중 글자를 그대로 확정한다 (포커스 이동·창 닫기 직전 등).
 
         1) IME 에 '지금 확정' 을 요청 — 대부분 IME 는 즉시 GCS_RESULTSTR 를 보내고
-           _proc 가 평소처럼 처리한다.
+           창 프로시저가 평소처럼 처리한다.
         2) 그래도 인라인 글자가 남아 있으면(IME 가 응답 안 함) 화면의 글자를
            확정 글자로 바꾸고, IME 쪽 조합은 취소해 나중에 중복 삽입되지 않게 한다.
         """
         if not self._comp_len or not self._alive():
+            self._comp_len = 0
             return
         self._notify(CPS_COMPLETE)
         if not self._comp_len:
             return
-        w = self.widget
-        try:
-            if self.is_text:
-                w.tag_remove(COMP_TAG, ANCHOR, f"{ANCHOR}+{self._comp_len}c")
-                # 실행 취소 기록에 남도록 지웠다가 다시 넣는다
-                s = w.get(ANCHOR, f"{ANCHOR}+{self._comp_len}c")
-                prev = self._undo_off()
-                try:
-                    w.delete(ANCHOR, f"{ANCHOR}+{self._comp_len}c")
-                finally:
-                    self._undo_restore(prev)
-                w.insert(ANCHOR, s)
-            # Entry 는 이미 일반 글자로 들어가 있다
-        except Exception as ex:
-            _dlog("commit-comp-error", self.hwnd, repr(ex))
+        _RAW.call("commit", self.path, self._comp_len)   # Entry 는 이미 일반 글자
         self._comp_len = 0
         self._notify(CPS_CANCEL)
 
@@ -685,23 +672,20 @@ class ImeComposer:
             pass
 
     def _insert_result(self, s):
-        """확정 글자 삽입 — 일반 타자와 똑같이 실행 취소 기록에 남는다."""
-        if not self._alive():
-            return
-        w = self.widget
-        try:
-            w.insert("insert", s)
-            if self.is_text:
-                w.see("insert")
-                # 메모 자동 저장 등 <<Modified>> 는 insert 로 자동 발생
-        except Exception as ex:
-            _dlog("insert-result-error", self.hwnd, repr(ex))
+        """확정 글자 삽입 — 일반 타자와 똑같이 실행 취소 기록에 남는다.
+        (메모 자동 저장 등 <<Modified>> 는 insert 로 자동 발생 — Tk 가 큐에 넣어
+         나중에 안전한 문맥에서 파이썬 바인딩을 부른다)"""
+        if self._alive():
+            _RAW.call("insert", self.path, s)
 
 
 def install(widget, bg=None, fg=None, font=None):
-    """위젯에 설치 — 흰 조합창 제거 + 인라인 조합. 실패해도 입력은 항상 안전."""
+    """위젯에 설치 — 흰 조합창 제거 + 인라인 조합. 실패해도 입력은 항상 안전.
+    Tcl 직접 호출 경로가 확인되지 않으면 훅을 걸지 않는다 (흰 상자는 남아도 강제종료는 없음)."""
     try:
-        _init_tcl(widget)
+        if not _RAW.init(widget):
+            _dlog("install-skip-no-rawtcl", 0)
+            return None
         return ImeComposer(widget, bg, fg, font)
     except Exception:
         _dlog("install-exception", 0)

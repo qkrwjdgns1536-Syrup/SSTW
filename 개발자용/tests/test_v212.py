@@ -27,6 +27,7 @@ ime_fix._DefSubclassProc = lambda h, m, w, l: passed.append(m) or 0
 
 txt = tk.Text(root, undo=True)
 txt.pack()
+check("Tcl C API 직접 호출 경로 준비 (창 프로시저 안 편집용)", ime_fix._RAW.init(txt))
 comp = ime_fix.ImeComposer(txt)
 comp.hwnd = 1234
 
@@ -139,6 +140,66 @@ hook._proc(thw, ime_fix.WM_IME_ENDCOMPOSITION, 0, 0, 0, 0)
 top_txt.destroy()
 top.update()
 check("글자 칸이 사라지면 훅 해제", thw not in ime_fix._HOOKS, list(ime_fix._HOOKS))
+
+# ---- [v2.12.4] 강제종료 재현: Tk 이벤트 처리 '도중' 창 프로시저가 불리는 실제 조건 ----
+# Tcl 타이머 콜백(ctypes)으로 창 프로시저를 부른다 = Windows 에서 DispatchMessage 가
+# Tk 이벤트 루프 안에서 SUBCLASSPROC 을 부르는 것과 같은 상황.
+# 예전(v2.12.1~v2.12.3)에는 여기서 "Fatal Python error: PyEval_RestoreThread" 로 즉사했다.
+import ctypes as _c
+_tcl = _c.CDLL("libtcl8.6.so")
+_tcl.Tcl_CreateTimerHandler.argtypes = (_c.c_int, _c.c_void_p, _c.c_void_p)
+top3 = tk.Toplevel(root)
+t3 = tk.Text(top3, undo=True)
+t3.pack()
+mods = []
+t3.bind("<<Modified>>", lambda e: (mods.append(1), t3.edit_modified(False)))   # 메모 자동저장처럼
+ime_fix.install(t3)
+top3.update()
+t3.focus_force()
+top3.update()
+t3.insert("1.0", "대한민국")
+t3.mark_set("insert", "1.2")
+h3 = ime_fix._HOOKS[int(top3.winfo_id())]
+c3 = t3._ime_composer
+hw3 = int(top3.winfo_id())
+script = [(ime_fix.WM_IME_STARTCOMPOSITION, 0, None)]
+for cs in ("ㅎ", "하", "한"):
+    script.append((ime_fix.WM_IME_COMPOSITION, ime_fix.GCS_COMPSTR, ("", cs)))
+script.append((ime_fix.WM_IME_COMPOSITION, ime_fix.GCS_RESULTSTR, ("한", "")))
+script.append((ime_fix.WM_IME_ENDCOMPOSITION, 0, None))
+rounds = [0]
+
+
+def _wndproc_inside_tk(_):
+    msg, flags, data = script[rounds[0] % len(script)]
+    if data is not None:
+        c3._read = lambda k, d=data: d[0] if k == ime_fix.GCS_RESULTSTR else d[1]
+    h3._proc(hw3, msg, 0, flags, 0, 0)          # 실제 훅 경로 (포커스 조회 포함)
+    h3._proc(hw3, 0x0200, 0, 0, 0, 0)          # 일반 메시지(WM_MOUSEMOVE)도 같은 훅을 지난다
+    rounds[0] += 1
+    if rounds[0] < len(script) * 40:          # (테스트 코드도 콜백 안에서는 tkinter 금지)
+        _tcl.Tcl_CreateTimerHandler(1, _CB3, None)
+
+
+_CB3 = _c.CFUNCTYPE(None, _c.c_void_p)(_wndproc_inside_tk)
+_tcl.Tcl_CreateTimerHandler(1, _CB3, None)
+ticks = []
+def _tick():
+    ticks.append(1)
+    if rounds[0] >= len(script) * 40:
+        root.after(50, root.quit)
+    else:
+        root.after(1, _tick)
+_tick()
+root.mainloop()
+check("Tk 이벤트 처리 중 한글 조합 240회 — 강제종료 없음", rounds[0] == len(script) * 40, rounds[0])
+check("…그 사이 파이썬 바인딩(<<Modified>>·after)도 정상 동작", len(mods) > 0 and len(ticks) > 10,
+      (len(mods), len(ticks)))
+check("중간 삽입 결과 '대한' + '한'×40 + '민국'", t3.get("1.0", "end-1c") == "대한" + "한" * 40 + "민국",
+      t3.get("1.0", "end-1c")[:20])
+check("조합 밑줄 태그 남지 않음", not t3.tag_ranges(ime_fix.COMP_TAG))
+t3.edit_undo()
+check("확정 글자는 실행 취소 가능", t3.get("1.0", "end-1c") != "대한" + "한" * 40 + "민국")
 
 # Entry
 ent = tk.Entry(root)
