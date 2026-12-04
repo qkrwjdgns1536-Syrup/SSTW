@@ -406,6 +406,65 @@ check("체크박스가 왼쪽 끝(본문 여백)에 붙음", _x_box <= 14, _x_bo
 check("줄바꿈된 줄이 박스 뒤 첫 글자에 세로 정렬 (나중에 친 글자 포함)",
       _wrapped is not None and abs(_wrapped - _x_first) <= 2, (_x_first, _wrapped))
 
+
+# ---------------------------------------------------------------- v2.12.7 사용자 요청 3건
+# (1) 띄어쓰기 없는 긴 글: 체크박스 뒤에서 바로 이어지고 글자 단위로 줄바꿈
+win3 = mgr.new_note()
+t3b = win3.text
+t3b.insert("1.0", "할일")
+win3.check_var.set(True)
+win3._on_checkbtn()
+t3b.insert("1.end", "ㅇ" * 60)
+win3.update()
+check("메모 줄바꿈 = 글자 단위", str(t3b.cget("wrap")) == "char", t3b.cget("wrap"))
+_y_box = t3b.dlineinfo("1.0")[1]      # 화면 줄의 위치 (글꼴 크기가 달라도 같은 줄이면 같음)
+_y_after = t3b.dlineinfo("1.2")[1]
+check("박스 바로 뒤 글자가 같은 줄에 (긴 글이 통째로 다음 줄로 안 넘어감)", _y_box == _y_after, (_y_box, _y_after))
+_lines = sorted({t3b.dlineinfo(f"1.{i}")[1] for i in range(2, 64) if t3b.dlineinfo(f"1.{i}")})
+_x2 = [t3b.bbox(f"1.{i}")[0] for i in range(2, 64) if t3b.dlineinfo(f"1.{i}") and t3b.dlineinfo(f"1.{i}")[1] == _lines[1]][0] if len(_lines) > 1 else None
+check("둘째 줄도 박스 뒤 글자 위치에 정렬", _x2 is not None and abs(_x2 - t3b.bbox("1.2")[0]) <= 2, (_x2, t3b.bbox("1.2")[0]))
+
+# (2) 색 견본판
+t3b.tag_add("sel", "1.2", "1.6")
+win3._pick_hl()
+win3.update()
+pop = win3._cpop
+sws = [w for w in pop.winfo_children()[0].winfo_children() if isinstance(w, tk.Frame) and str(w.cget("cursor")) == "hand2"]
+check("형광펜 견본판: 색 20가지", len(sws) == 20, len(sws))
+_cols = {str(w.cget("bg")).lower() for w in sws}
+check("형광펜 색이 다양함 (붉은 계열만이 아님)", {"#fff176", "#b3e5fc", "#c5e1a5", "#d1c4e9"} <= _cols, _cols)
+sws[3].event_generate("<Button-1>")
+win3.update()
+check("견본판에서 고른 색이 선택 글자에 적용", "h_#b3e5fc" in t3b.tag_names("1.3"), t3b.tag_names("1.3"))
+check("고르면 견본판 닫힘", not pop.winfo_exists())
+t3b.tag_add("sel", "1.2", "1.6")
+win3._pick_hl()
+win3.update()
+_clear = [w for w in win3._cpop.winfo_children()[0].winfo_children() if isinstance(w, tk.Frame)][-1]
+[l for l in _clear.winfo_children() if l.cget("text") == "형광펜 지우기"][0].event_generate("<Button-1>")
+win3.update()
+check("'형광펜 지우기'", not any(t.startswith("h_") for t in t3b.tag_names("1.3")), t3b.tag_names("1.3"))
+t3b.tag_add("sel", "1.2", "1.4")
+win3._pick_color()
+win3.update()
+_tc = [w for w in win3._cpop.winfo_children()[0].winfo_children() if isinstance(w, tk.Frame) and str(w.cget("cursor")) == "hand2"]
+check("글색 견본판: 색 20가지", len(_tc) == 20, len(_tc))
+win3._cpop.destroy()
+
+# (3) D-Day 창: 타이머가 화면 오른쪽 끝이어도 창 전체가 화면 안
+import dday as _dd
+_sw = root.winfo_screenwidth()
+_tm = tk.Toplevel(root)
+_tm.geometry(f"336x182+{_sw - 346}+40")
+_tm.update()
+_dw = _dd.DdayWindow(_tm, store=_dd.DDayStore(os.path.join(tmp, "dd.json")))
+_dw.update()
+check("D-Day 창이 화면 안 (✕ 보임)", _dw.winfo_x() + _dw.winfo_width() <= _sw, (_dw.winfo_x(), _dw.winfo_width(), _sw))
+check("D-Day 창 오른쪽 끝을 타이머에 맞춤", abs((_dw.winfo_x() + 440) - (_sw - 346 + 336)) <= 2,
+      (_dw.winfo_x() + 440, _sw - 10))
+check("D-Day 창은 타이머 바로 아래", _dw.winfo_y() >= 40 + 182, _dw.winfo_y())
+_dw.destroy(); _tm.destroy()
+
 # ---------------------------------------------------------------- 결과
 ok = sum(1 for _, c, _ in RESULTS if c)
 for name, c, d in RESULTS:

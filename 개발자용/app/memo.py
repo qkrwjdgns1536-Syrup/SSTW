@@ -231,7 +231,7 @@ class StickyNote(tk.Toplevel):
         self.body = tk.Frame(self, bg=self.bg)
         self.body.pack(fill="both", expand=True,
                        padx=(8, EDGE + 2), pady=(2, EDGE + 2))
-        self.text = tk.Text(self.body, wrap="word", font=FONT, height=3,
+        self.text = tk.Text(self.body, wrap="char", font=FONT, height=3,   # [v2.12.7] 글자 단위 줄바꿈 (띄어쓰기 없는 긴 글이 통째로 넘어가지 않게 — 사용자 요청)
                             bg=self.bg, fg=NOTE_TEXT, insertbackground=NOTE_TEXT,
                             selectbackground=_shade(self.bg, 0.88), selectforeground=NOTE_TEXT,
                             relief="flat", bd=0, highlightthickness=0,
@@ -394,24 +394,109 @@ class StickyNote(tk.Toplevel):
             self.text.tag_add(tag, a, b)
         self.text.edit_modified(True)
 
+    # [v2.12.7] 색 견본판 — Word·한글처럼 버튼을 누르면 바로 고를 수 있는 기본 색.
+    # (Windows 색 대화상자의 '사용자 지정 색' 16칸은 Tk 가 붉은 계열로 채워 바꿀 수 없어,
+    #  견본판을 먼저 보여주고 '다른 색…' 으로만 대화상자를 연다 — 사용자 요청)
+    TEXT_COLORS = (
+        ("#000000", "검정"), ("#e53935", "빨강"), ("#fb8c00", "주황"), ("#c79100", "겨자"),
+        ("#43a047", "초록"), ("#00acc1", "청록"), ("#1e88e5", "파랑"), ("#3949ab", "남색"),
+        ("#8e24aa", "보라"), ("#d81b60", "분홍"),
+        ("#595959", "진회색"), ("#b71c1c", "진빨강"), ("#e65100", "진주황"), ("#795548", "갈색"),
+        ("#1b5e20", "진초록"), ("#006064", "진청록"), ("#0d47a1", "진파랑"), ("#1a237e", "진남색"),
+        ("#4a148c", "진보라"), ("#880e4f", "진분홍"),
+    )
+    HL_COLORS = (
+        ("#fff176", "노랑"), ("#c5e1a5", "연두"), ("#a5d6a7", "초록"), ("#b3e5fc", "하늘"),
+        ("#90caf9", "파랑"), ("#d1c4e9", "연보라"), ("#ce93d8", "보라"), ("#f8bbd0", "분홍"),
+        ("#ffab91", "살구"), ("#ffcc80", "주황"),
+        ("#ffff00", "형광 노랑"), ("#76ff03", "형광 연두"), ("#00e5ff", "형광 하늘"),
+        ("#ff80ab", "형광 분홍"), ("#ff9100", "형광 주황"), ("#ea80fc", "형광 보라"),
+        ("#eeeeee", "연회색"), ("#bdbdbd", "회색"), ("#ef9a9a", "연빨강"), ("#80cbc4", "민트"),
+    )
+
     def _pick_color(self):
-        from tkinter import colorchooser
         a, b = self._fmt_range()
-        _rgb, hexcol = colorchooser.askcolor(parent=self, title="글씨 색")
-        if hexcol:
-            self._set_color(a, b, str(hexcol))
+        self._color_popup("글씨 색", self.TEXT_COLORS,
+                          lambda col: self._set_color(a, b, col), clear=None)
 
     def _pick_hl(self):
-        from tkinter import colorchooser
         a, b = self._fmt_range()
-        # 이미 형광펜이면 같은 동작으로 지우기 (사용성)
-        for t in self.text.tag_names(a):
-            if t.startswith("h_"):
-                self._set_hl(a, b, None)
+        self._color_popup("형광펜", self.HL_COLORS,
+                          lambda col: self._set_hl(a, b, col),
+                          clear=lambda: self._set_hl(a, b, None))
+
+    def _color_popup(self, title, colors, on_pick, clear=None):
+        """서식 바 위에 뜨는 색 견본판 (10×2) + '다른 색…' (+ 형광펜은 '지우기')."""
+        old = getattr(self, "_cpop", None)
+        if old is not None and old.winfo_exists():
+            old.destroy()
+        pop = tk.Toplevel(self)
+        self._cpop = pop
+        pop.overrideredirect(True)
+        try:
+            pop.attributes("-topmost", True)
+        except tk.TclError:
+            pass
+        frame = tk.Frame(pop, bg="#ffffff", highlightbackground="#c8c8c8",
+                         highlightthickness=1, padx=8, pady=6)
+        frame.pack()
+        tk.Label(frame, text=title, bg="#ffffff", fg="#5a5f6e",
+                 font=("Malgun Gothic", 9, "bold")).grid(row=0, column=0, columnspan=10,
+                                                          sticky="w", pady=(0, 4))
+
+        def choose(col):
+            pop.destroy()
+            on_pick(col)
+
+        for i, (col, name) in enumerate(colors):
+            sw = tk.Frame(frame, bg=col, width=20, height=20, cursor="hand2",
+                          highlightbackground="#d0d0d0", highlightthickness=1)
+            sw.grid(row=1 + i // 10, column=i % 10, padx=2, pady=2)
+            sw.bind("<Button-1>", lambda e, c=col: choose(c))
+            sw.bind("<Enter>", lambda e, w=sw: w.config(highlightbackground="#333333"))
+            sw.bind("<Leave>", lambda e, w=sw: w.config(highlightbackground="#d0d0d0"))
+        bar = tk.Frame(frame, bg="#ffffff")
+        bar.grid(row=3, column=0, columnspan=10, sticky="we", pady=(6, 0))
+
+        def more():
+            pop.destroy()
+            from tkinter import colorchooser
+            _rgb, hexcol = colorchooser.askcolor(parent=self, title=title + " — 다른 색")
+            if hexcol:
+                on_pick(str(hexcol))
+
+        def link(text, cmd, side):
+            l = tk.Label(bar, text=text, bg="#ffffff", fg="#1e66d0", cursor="hand2",
+                         font=("Malgun Gothic", 9))
+            l.pack(side=side)
+            l.bind("<Button-1>", lambda e: cmd())
+        link("다른 색…", more, "left")
+        if clear is not None:
+            link("형광펜 지우기", lambda: (pop.destroy(), clear()), "right")
+        # 서식 바 바로 위에 (화면 밖이면 안쪽으로)
+        pop.update_idletasks()
+        pw, ph = pop.winfo_reqwidth(), pop.winfo_reqheight()
+        x = self.fmt.winfo_rootx()
+        y = self.fmt.winfo_rooty() - ph - 4
+        try:
+            x, y = clamp_to_screen(x, y, pw, ph, self.winfo_screenwidth(),
+                                   self.winfo_screenheight())
+        except Exception:
+            pass
+        pop.geometry(f"+{x}+{y}")
+        pop.bind("<Escape>", lambda e: pop.destroy())
+        def _maybe_close():
+            # 견본판 밖(메모 본문·다른 창)으로 포커스가 가면 닫는다
+            if not pop.winfo_exists():
                 return
-        _rgb, hexcol = colorchooser.askcolor(parent=self, title="형광펜 색")
-        if hexcol:
-            self._set_hl(a, b, str(hexcol))
+            try:
+                f = pop.focus_get()
+            except Exception:
+                f = None
+            if f is None or not str(f).startswith(str(pop)):
+                pop.destroy()
+        pop.bind("<FocusOut>", lambda e: pop.after(150, _maybe_close))
+        pop.focus_force()
 
     def _init_fmt_tags(self):
         """굵기×크기 조합 태그 8개 (f_굵기크기) — 글자마다 다른 서식 가능."""
