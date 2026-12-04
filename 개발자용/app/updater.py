@@ -34,10 +34,76 @@ _wininet.InternetOpenUrlA.argtypes = [wintypes.HANDLE, wintypes.LPCSTR,
 _wininet.InternetReadFile.argtypes = [wintypes.HANDLE, wintypes.LPVOID,
                                       wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
 _wininet.InternetCloseHandle.argtypes = [wintypes.HANDLE]
+# [v2.12] 나머지 WinINet 함수도 서명을 명시한다 — 예전엔 기본(int)으로 호출돼
+# 64비트에서 핸들·포인터가 잘릴 수 있었다(드물게 원인 불명 강제종료의 후보)
+_wininet.InternetConnectA.restype = wintypes.HANDLE
+_wininet.InternetConnectA.argtypes = [wintypes.HANDLE, wintypes.LPCSTR, wintypes.WORD,
+                                      wintypes.LPCSTR, wintypes.LPCSTR, wintypes.DWORD,
+                                      wintypes.DWORD, ctypes.c_size_t]
+_wininet.HttpOpenRequestA.restype = wintypes.HANDLE
+_wininet.HttpOpenRequestA.argtypes = [wintypes.HANDLE, wintypes.LPCSTR, wintypes.LPCSTR,
+                                      wintypes.LPCSTR, wintypes.LPCSTR, ctypes.c_void_p,
+                                      wintypes.DWORD, ctypes.c_size_t]
+_wininet.HttpSendRequestA.restype = wintypes.BOOL
+_wininet.HttpSendRequestA.argtypes = [wintypes.HANDLE, wintypes.LPCSTR, wintypes.DWORD,
+                                      ctypes.c_void_p, wintypes.DWORD]
+_wininet.InternetSetOptionA.restype = wintypes.BOOL
+_wininet.InternetSetOptionA.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                        ctypes.c_void_p, wintypes.DWORD]
+_wininet.InternetQueryOptionA.restype = wintypes.BOOL
+_wininet.InternetQueryOptionA.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                          ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+_wininet.InternetReadFile.restype = wintypes.BOOL
+_wininet.HttpQueryInfoA.restype = wintypes.BOOL
+_wininet.HttpQueryInfoA.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p,
+                                    ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD)]
 _INTERNET_OPEN_TYPE_PRECONFIG = 0
 _INTERNET_FLAG_RELOAD = 0x80000000
 _INTERNET_FLAG_NO_CACHE_WRITE = 0x04000000
 _INTERNET_FLAG_NO_UI = 0x00000200
+_HTTP_QUERY_STATUS_CODE = 19
+_HTTP_QUERY_FLAG_NUMBER = 0x20000000
+
+
+def _set_timeouts(handle, timeout_ms):
+    """연결·송신·수신 타임아웃 + 재시도 1회.
+
+    [v2.12 버그 수정] 예전엔 InternetOpenUrlA '이후' 요청 핸들에 설정했는데,
+    InternetOpenUrlA 가 이미 연결·요청·응답 헤더 수신까지 끝낸 뒤라 효과가 없었다.
+    → 학교 방화벽이 패킷을 조용히 버리면 기본값(최대 수 분) 동안 멈췄다.
+    이제 세션 핸들(InternetOpenA 직후)에 걸어 이후 모든 단계에 적용된다."""
+    tmo = wintypes.DWORD(int(timeout_ms))
+    for opt in (2, 5, 6):              # CONNECT / SEND / RECEIVE (ms)
+        try:
+            _wininet.InternetSetOptionA(handle, opt, ctypes.byref(tmo), 4)
+        except Exception:
+            pass
+    one = wintypes.DWORD(1)
+    try:
+        _wininet.InternetSetOptionA(handle, 3, ctypes.byref(one), 4)   # CONNECT_RETRIES
+    except Exception:
+        pass
+
+
+def _status(hreq):
+    """HTTP 상태 코드 (알 수 없으면 0)."""
+    code = wintypes.DWORD(0)
+    ln = wintypes.DWORD(4)
+    try:
+        if _wininet.HttpQueryInfoA(hreq, _HTTP_QUERY_STATUS_CODE | _HTTP_QUERY_FLAG_NUMBER,
+                                   ctypes.byref(code), ctypes.byref(ln), None):
+            return int(code.value)
+    except Exception:
+        pass
+    return 0
+
+
+def _check_status(hreq, url):
+    """[v2.12] 2xx 가 아니면 실패로 본다 — 학교 차단 안내 페이지(403/404 HTML)를
+    정상 응답으로 오인해 버전 번호나 exe 로 쓰는 일을 막는다."""
+    st = _status(hreq)
+    if st and not (200 <= st < 300):
+        raise RuntimeError(f"HTTP {st}: {url}")
 
 
 def _gh(args):
@@ -63,6 +129,7 @@ def _urlopen_post(url, data, headers=None, timeout_ms=8000):
                                   None, None, 0)
     if not inet:
         raise RuntimeError("InternetOpen failed")
+    _set_timeouts(inet, timeout_ms)
     try:
         port = u.port or (443 if u.scheme == "https" else 80)
         hconn = _wininet.InternetConnectA(inet, u.hostname.encode(), port,
@@ -77,17 +144,13 @@ def _urlopen_post(url, data, headers=None, timeout_ms=8000):
                                             None, None, None, flags, 0)
             if not hreq:
                 raise RuntimeError("request failed")
-            # 타임아웃 — 차단된 네트워크(학교 등)에서 무한 대기로 앱이 멈추는 것 방지 (사용자 제보)
-            tmo = ctypes.c_int(int(timeout_ms))
-            for opt in (2, 5, 6):      # CONNECT/SEND/RECEIVE (ms)
-                try:
-                    _wininet.InternetSetOptionA(hreq, opt, ctypes.byref(tmo), 4)
-                except Exception:
-                    pass
+            _set_timeouts(hreq, timeout_ms)
             try:
+                hb = hdrs.encode()
                 if not _wininet.HttpSendRequestA(
-                        hreq, hdrs.encode(), len(hdrs.encode()), data, len(data)):
+                        hreq, hb or None, len(hb), data, len(data)):
                     raise RuntimeError("send failed")
+                # (POST 는 컴시간 전용 — 토큰 만료 등도 본문으로 판단하므로 상태 코드로 막지 않는다)
                 buf = ctypes.create_string_buffer(65536)
                 got = wintypes.DWORD()
                 chunks = []
@@ -113,10 +176,11 @@ def _urlopen(url, token=None, accept=None, out_path=None, timeout_ms=8000):
         headers += f"Accept: {accept}\r\n"
     if token:
         headers += f"Authorization: Bearer {token}\r\n"
-    inet = _wininet.InternetOpenA(b"ScheduleTimerWidget", _INTERNET_OPEN_TYPE_PRECONFIG,
+    inet = _wininet.InternetOpenA(b"SSTW", _INTERNET_OPEN_TYPE_PRECONFIG,
                                   None, None, 0)
     if not inet:
         raise RuntimeError("InternetOpen failed")
+    _set_timeouts(inet, timeout_ms)
     try:
         hreq = _wininet.InternetOpenUrlA(
             inet, url.encode(), headers.encode() or None, len(headers.encode()),
@@ -124,14 +188,8 @@ def _urlopen(url, token=None, accept=None, out_path=None, timeout_ms=8000):
             | _INTERNET_FLAG_NO_UI, 0)
         if not hreq:
             raise RuntimeError("download failed: " + url)
-        # 타임아웃 — 차단된 네트워크(학교 등)에서 무한 대기로 앱이 멈추는 것 방지 (사용자 제보)
-        tmo = ctypes.c_int(int(timeout_ms))
-        for opt in (2, 5, 6):          # CONNECT/SEND/RECEIVE (ms)
-            try:
-                _wininet.InternetSetOptionA(hreq, opt, ctypes.byref(tmo), 4)
-            except Exception:
-                pass
         try:
+            _check_status(hreq, url)
             buf = ctypes.create_string_buffer(65536)
             got = wintypes.DWORD()
             chunks = []
@@ -162,6 +220,7 @@ def _resolve_final_url(url, timeout_ms=15000):
     inet = _wininet.InternetOpenA(b"SSTW", _INTERNET_OPEN_TYPE_PRECONFIG, None, None, 0)
     if not inet:
         return None
+    _set_timeouts(inet, timeout_ms)
     try:
         hreq = _wininet.InternetOpenUrlA(
             inet, url.encode(), None, 0,
@@ -170,12 +229,8 @@ def _resolve_final_url(url, timeout_ms=15000):
         if not hreq:
             return None
         try:
-            tmo = ctypes.c_int(int(timeout_ms))
-            for opt in (2, 5, 6):
-                try:
-                    _wininet.InternetSetOptionA(hreq, opt, ctypes.byref(tmo), 4)
-                except Exception:
-                    pass
+            if _status(hreq) not in (0, 200):
+                return None
             buf = ctypes.create_string_buffer(2048)
             ln = wintypes.DWORD(2048)
             if _wininet.InternetQueryOptionA(hreq, 34, buf, ctypes.byref(ln)):  # INTERNET_OPTION_URL=34
@@ -236,7 +291,8 @@ def latest_release(token=None):
             # 폴백: jsDelivr 미러의 version.txt (github.com 완전 차단 학교 대비)
             vt = _urlopen(f"{MIRROR_DL}/version.txt", timeout_ms=15000)
             if vt:
-                m2 = re.search(r"(\d+\.\d+\.\d+)", vt.decode("utf-8", "replace"))
+                # 파일 전체가 버전 한 줄일 때만 인정 — 차단 안내 페이지 속 IP(10.1.2.3 등) 오인 방지
+                m2 = re.fullmatch(r"\s*v?(\d+\.\d+\.\d+)\s*", vt.decode("utf-8", "replace"))
                 if m2:
                     return {"version": m2.group(1), "tag": "v" + m2.group(1),
                             "asset_id": None, "body": ""}
@@ -257,6 +313,17 @@ def latest_release(token=None):
     }
 
 
+def _valid_exe(path):
+    """받은 파일이 진짜 실행 파일인지 — 크기 + 'MZ' 머리말 (차단 안내 페이지 오인 방지)."""
+    try:
+        if os.path.getsize(path) <= 1_000_000:
+            return False
+        with open(path, "rb") as f:
+            return f.read(2) == b"MZ"
+    except Exception:
+        return False
+
+
 def download_asset(tag, dest_dir, token=None):
     """ASSET_NAME 을 dest_dir 에 내려받고 경로를 반환 (실패 시 None)."""
     os.makedirs(dest_dir, exist_ok=True)
@@ -269,21 +336,20 @@ def download_asset(tag, dest_dir, token=None):
     # ① 공개 URL 직접 다운로드 — gh·토큰 없이 동작 (학교 네트워크 해소 핵심)
     try:
         _urlopen(f"{PUBLIC_DL}/{tag}/{ASSET_NAME}", out_path=out, timeout_ms=30000)
-        if os.path.exists(out) and os.path.getsize(out) > 1_000_000:  # 부분 다운로드 차단 (점검 발견)
+        if _valid_exe(out):  # 부분 다운로드 차단 (점검 발견)
             return out
     except Exception:
         pass
     # ② jsDelivr 미러 (github.com 차단 학교 대비 — 파일리 방식)
     try:
         _urlopen(f"{MIRROR_DL}/SSTW.bin", out_path=out, timeout_ms=30000)  # .bin = jsDelivr .exe 403 우회
-        if os.path.exists(out) and os.path.getsize(out) > 1_000_000:
+        if _valid_exe(out):
             return out
     except Exception:
         pass
     # ③ gh CLI
     if _gh(["release", "download", tag, "-R", REPO, "-p", ASSET_NAME,
-            "-D", dest_dir, "--clobber"]) is not None and os.path.exists(out) \
-            and os.path.getsize(out) > 1_000_000:  # 부분 다운로드 차단 (점검 발견)
+            "-D", dest_dir, "--clobber"]) is not None and _valid_exe(out):
         return out
     # ④ 토큰으로 GitHub API 에셋 직접 다운로드
     if token:
@@ -293,7 +359,7 @@ def download_asset(tag, dest_dir, token=None):
                 _urlopen(f"https://api.github.com/repos/{REPO}/releases/assets/{rel['asset_id']}",
                          token, accept="application/octet-stream", out_path=out,
                          timeout_ms=30000)
-                if os.path.exists(out) and os.path.getsize(out) > 1_000_000:
+                if _valid_exe(out):
                     return out
         except Exception:
             pass
@@ -314,7 +380,7 @@ def apply_update(new_exe):
     try:
         if os.path.abspath(cur).lower() == os.path.abspath(new_exe).lower():
             return False
-        if not os.path.exists(new_exe) or os.path.getsize(new_exe) < 1_000_000:
+        if not _valid_exe(new_exe):
             return False
         bak = cur + ".old"
         if os.path.exists(bak):

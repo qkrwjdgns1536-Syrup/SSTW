@@ -204,7 +204,16 @@ class DDayStore:
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 break
+            except FileNotFoundError:
+                continue
             except Exception:
+                # [v2.12] 깨진 파일은 보관 (다음 저장이 덮어써 D-Day 가 사라지는 일 방지)
+                try:
+                    import shutil
+                    import time as _t
+                    shutil.copy2(path, path + ".broken-" + _t.strftime("%Y%m%d-%H%M%S"))
+                except Exception:
+                    pass
                 continue
         self.items = [it for it in (data or {}).get("ddays", [])
                       if isinstance(it, dict) and it.get("id")]
@@ -296,8 +305,10 @@ class CalendarFrame(tk.Frame):
     (월 단위 조회 — 전력 절약). 바깥에 테두리를 두른다.
     """
 
-    def __init__(self, master, on_pick, bg, fg, accent, mute, font=("Segoe UI", 9)):
+    def __init__(self, master, on_pick, bg, fg, accent, mute, font=("Segoe UI", 9),
+                 widget_ref=None):
         super().__init__(master, bg=mute, padx=2, pady=2)   # 테두리(2px)
+        self._widget_ref = widget_ref   # [v2.12] 첫 달 휴업일도 표시되도록 그리기 전에 연결
         self.on_pick = on_pick
         self.bg, self.fg, self.accent, self.mute = bg, fg, accent, mute
         self.font = font
@@ -378,25 +389,61 @@ class CalendarFrame(tk.Frame):
         self.year, self.month = y, m
         self._rebuild()
 
+    _HOL_CACHE = {}     # (org, code, yyyymm) → {ymd: 일정명} — 실행 중에만 기억
+
     def _load_holidays(self):
+        """[v2.12] 학사일정은 백그라운드에서 — 예전엔 달을 넘길 때마다 화면 스레드에서
+        NEIS 를 기다려 학교망에서 달력이 수십 초씩 멈췄다. 받기 전엔 일요일만 빨강."""
         try:
-            import neis
-            yyyymm = f"{self.year:04d}{self.month:02d}"
             widget = getattr(self, "_widget_ref", None)
-            n = (widget.cfg.get("neis") or {}) if widget is not None else {}
-            if n.get("org") and n.get("code"):
-                self.holidays = neis.holidays_month(n, yyyymm)
-            else:
-                self.holidays = {}
+            n = dict((widget.cfg.get("neis") or {}) if widget is not None else {})
         except Exception:
+            n = {}
+        yyyymm = f"{self.year:04d}{self.month:02d}"
+        if not (n.get("org") and n.get("code")):
             self.holidays = {}
+            return
+        key = (n.get("org"), n.get("code"), yyyymm)
+        if key in self._HOL_CACHE:
+            self.holidays = self._HOL_CACHE[key]
+            return
+        self.holidays = {}
+        if getattr(self, "_hol_busy", None) == key:
+            return
+        self._hol_busy = key
+
+        def _work():
+            try:
+                import neis
+                got = neis.holidays_month(n, yyyymm)
+            except Exception:
+                got = {}
+
+            def _done():
+                self._hol_busy = None
+                self._HOL_CACHE[key] = got
+                try:
+                    if self.winfo_exists() and f"{self.year:04d}{self.month:02d}" == yyyymm and got:
+                        self.holidays = got
+                        self._draw_grid()
+                except Exception:
+                    pass
+            try:
+                self.after(0, _done)
+            except Exception:
+                pass
+        import threading
+        threading.Thread(target=_work, daemon=True).start()
 
     def _rebuild(self):
-        for c in self.gridf.winfo_children():
-            c.destroy()
         self.year_lbl.config(text=f"{self.year}년")
         self.month_lbl.config(text=f" {self.month}월")
         self._load_holidays()
+        self._draw_grid()
+
+    def _draw_grid(self):
+        for c in self.gridf.winfo_children():
+            c.destroy()
         for d, lbl in enumerate(("일", "월", "화", "수", "목", "금", "토")):
             tk.Label(self.gridf, text=lbl, bg=self.bg, fg=self.mute,
                      font=("Segoe UI", 8, "bold"), width=4).grid(row=0, column=d)
@@ -643,8 +690,8 @@ class DdayWindow(tk.Toplevel):
             return
         self._h_keep = max(self.winfo_height(), 230)
         c = CalendarFrame(self, on_pick=self._pick_date,
-                          bg=WIN_BG, fg=TEXT, accent=ACCENT, mute=MUTE)
-        c._widget_ref = getattr(self, "widget_ref", None)
+                          bg=WIN_BG, fg=TEXT, accent=ACCENT, mute=MUTE,
+                          widget_ref=getattr(self, "widget_ref", None))
         c.pack(fill="x", before=self.status)
         self.cal = c
         self.geometry("")   # 내용에 맞게 자동 높이
