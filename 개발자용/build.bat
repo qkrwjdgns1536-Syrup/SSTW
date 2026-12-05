@@ -21,7 +21,7 @@ python -m PyInstaller --noconfirm --onefile --windowed ^
     --icon "%~dp0assets\icon.ico" ^
     --version-file "%~dp0build\file_version.txt" ^
     --add-data "%~dp0assets\icon.ico;assets" ^
-    --hidden-import memo --hidden-import collapse --hidden-import resize --hidden-import updater --hidden-import ime_fix --hidden-import dday ^
+    --hidden-import memo --hidden-import collapse --hidden-import resize --hidden-import updater --hidden-import ime_fix --hidden-import dday --hidden-import neis --hidden-import comci --hidden-import alrimi ^
     --exclude-module ssl --exclude-module _ssl --exclude-module hashlib --exclude-module _hashlib ^
     --exclude-module unittest --exclude-module pydoc --exclude-module doctest ^
     --name SSTW ^

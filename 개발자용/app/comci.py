@@ -32,6 +32,13 @@ from updater import _urlopen, _urlopen_post   # WinINet (설치본에 hashlib �
 
 BASE = "http://comci.net:4082"
 _TIMEOUT = 15
+_TIMEOUT_MS = 18000      # 학교망은 느릴 수 있다 (SchoolBoard 와 같은 18초)
+# 브라우저처럼 보내기 — 학교 보안장비·웹필터가 낯선 프로그램 이름(User-Agent)을
+# 막는 경우가 있다. SchoolBoard(학교망에서 동작 확인)와 같은 헤더를 쓴다.
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+_HDRS = {"Accept": "*/*", "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+         "Cache-Control": "no-cache"}
 
 # 모듈 캐시 (토큰·키 — /st 는 자주 안 바뀐다)
 _CACHE = {"token": None, "aes": None, "xor": None}
@@ -54,7 +61,7 @@ def _session(force=False):
     """토큰 + AES 키 + XOR 키 — 매번 페이지에서 추출(방식이 바뀌어도 적응)."""
     if not force and _CACHE["token"]:
         return _CACHE["token"], _CACHE["aes"], _CACHE["xor"]
-    raw = _urlopen(BASE + "/st")
+    raw = _urlopen(BASE + "/st", timeout_ms=_TIMEOUT_MS, agent=_UA, extra_headers=_HDRS)
     html = raw.decode("euc-kr", "replace")
     m = re.search(r"__HourRequestToken='([0-9A-Fa-f]+)'", html)
     if not m:
@@ -160,8 +167,9 @@ def _post(body_b64, token):
     _last_req[0] = _t.time()
     raw = _urlopen_post(
         BASE + "/" + ((_CACHE.get("proto") or {}).get("path") or "439525"), body_b64.encode(),
-        {"X-Hour-Token": token,
-         "Content-Type": "text/plain; charset=UTF-8"})
+        dict(_HDRS, **{"X-Hour-Token": token,
+                       "Content-Type": "text/plain; charset=UTF-8"}),
+        timeout_ms=_TIMEOUT_MS, agent=_UA)
     return raw.decode("utf-8", "replace")
 
 
@@ -480,7 +488,7 @@ def teacher_week(data, name):
         mon = None
     bunri = _bunri(data)
     for yo in range(1, 6):            # 월~금
-        for g in range(1, 4):
+        for g in range(1, len(banch)):          # 초등학교(6학년)도 — 예전엔 1~3학년만
             for c in range(1, int(banch[g] or 0) + 1):
                 for p in range(1, 9):
                     try:
@@ -525,7 +533,40 @@ def changed_week(data, name):
             old = _cell(ref[g][c][d][p], bunri)
         except (IndexError, KeyError, TypeError):
             pass
-        if marked or (old is not None and old != got):
+        # 컴시간알리미 자료(_ref_full)는 기본 시간표가 온전해서 '빈 칸에 새로 생긴 수업'도 변경이다
+        if marked or (old is not None and old != got) or (old is None and data.get("_ref_full")):
             ymd = (mon + datetime.timedelta(days=d - 1)).strftime("%Y%m%d")
             out.add((ymd, p))
     return out
+
+
+# -- 이 PC의 컴시간알리미 자료 우선 (학교망 차단 해소) -------------------------
+LAST_SOURCE = ""      # "alrimi" | "web" — 화면 안내용
+
+
+def _local():
+    try:
+        import alrimi
+        return alrimi.load_best()
+    except Exception:
+        return None
+
+
+def local_available():
+    """이 PC에 컴시간알리미 시간표 파일이 있는지 (있으면 그 dict)."""
+    return _local()
+
+
+def fetch_best(code=None):
+    """교사 시간표 자료 — ① 이 PC의 컴시간알리미 파일(네트워크 불필요, 학교망 OK)
+    ② 컴시간 웹 서버(comci.net:4082). 둘 다 안 되면 예외."""
+    global LAST_SOURCE
+    d = _local()
+    if d and d.get("AUD886"):
+        LAST_SOURCE = "alrimi"
+        return d
+    if code in (None, "", "alrimi"):
+        raise RuntimeError("이 PC에서 컴시간알리미 시간표 파일을 찾지 못했어요")
+    j = fetch_timetable(code)
+    LAST_SOURCE = "web"
+    return j
