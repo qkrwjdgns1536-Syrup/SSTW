@@ -151,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.12"
+APP_VERSION = "2.12.13"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -618,6 +618,16 @@ def merge_generated(old, new):
             kept.append({"name": name, "start": min_to_hm(bs), "end": min_to_hm(be)})
     merged = sorted(kept + list(new), key=lambda b: hm_to_min(b["start"]))
     return merged, kept
+
+
+def _where(picked, school_name=""):
+    """'(신길중학교 · 학교코드 95021)' / '(이 PC 컴시간알리미 자료 …)' 표시용."""
+    code = (picked or {}).get("code")
+    name = str((picked or {}).get("name") or "")
+    if str(code).isdigit():
+        nm = school_name or ("" if name.startswith("학교코드") else name)
+        return " · ".join(x for x in (nm, f"학교코드 {code}") if x)
+    return " ".join(x for x in (str((picked or {}).get("region") or ""), name) if x)
 
 
 def _code_label(code):
@@ -1221,6 +1231,7 @@ class Widget:
         테두리 없는 투명 창이 화면에서 사라졌다 (v2.12.9 학교 노트북 실측 — 바깥에서 보내던
         SW_RESTORE 와 같은 현상). 이제 보이는 창은 올리기(lift)만 하고, 접힌 위젯은 펼친다.
         숨겨진 창에 대한 deiconify 는 하지 않는다(메모의 접힘은 사용자가 고른 상태)."""
+        self._diag("show-request")
         if self._circle is not None:
             self.restore()
             return
@@ -1237,6 +1248,35 @@ class Widget:
             for n in list(getattr(self.notes, "windows", []) or []):
                 if n.winfo_exists() and n.state() == "normal":
                     n.lift()
+        except Exception:
+            pass
+
+    def _diag(self, tag, only_if_changed=False):
+        """[v2.12.13] 위젯 창 상태를 crash.log 에 한 줄 — 위젯이 사라지는 원인 추적용
+        (Tk 상태·보임·위치·확장 스타일·투명도). 변화가 있을 때만 쓰면 용량·전력 영향 없음."""
+        try:
+            info = {"tk": self.root.state(), "geo": self.root.winfo_geometry(),
+                    "view": self.root.winfo_viewable(), "circle": self._circle is not None}
+            if sys.platform == "win32":
+                u = ctypes.windll.user32
+                h = wintypes.HWND(int(self.root.wm_frame(), 16))
+                r = wintypes.RECT()
+                u.GetWindowRect(h, ctypes.byref(r))
+                key, a, fl = wintypes.COLORREF(), wintypes.BYTE(), wintypes.DWORD()
+                ok = u.GetLayeredWindowAttributes(h, ctypes.byref(key), ctypes.byref(a), ctypes.byref(fl))
+                u.GetWindowLongW.restype = ctypes.c_long
+                info.update(hwnd=hex(h.value or 0), vis=bool(u.IsWindowVisible(h)),
+                            iconic=bool(u.IsIconic(h)),
+                            rect=(r.left, r.top, r.right, r.bottom),
+                            ex=hex(u.GetWindowLongW(h, GWL_EXSTYLE) & 0xFFFFFFFF),
+                            layer=(hex(key.value), a.value, fl.value) if ok else None)
+            sig = repr(sorted(info.items()))
+            if only_if_changed and sig == getattr(self, "_diag_sig", None):
+                return
+            self._diag_sig = sig
+            f = getattr(_install_crash_log, "file", None)
+            if f is not None:
+                f.write("[diag] %s %s %s\n" % (datetime.now().strftime("%H:%M:%S"), tag, sig))
         except Exception:
             pass
 
@@ -1263,6 +1303,7 @@ class Widget:
 
     def apply_pin(self):
         pinned = self.cfg.get("widget_pinned", True)
+        self._applied_pin = pinned
         try:
             # 고정 상태를 색으로도 알려준다 (📌=밝음 / 📍=흐림)
             self.canvas.itemconfig(self.pin_btn, text="📌" if pinned else "📍",
@@ -1279,6 +1320,7 @@ class Widget:
     def apply_transparency(self):
         """색키 투명 + 전역 투명도를 Win32 로 한 번에 적용한다."""
         alpha = float(self.cfg.get("opacity", 0.97))
+        self._applied_alpha = alpha
         try:
             self.root.wm_attributes("-transparentcolor", KEY_COLOR)
             self.root.wm_attributes("-alpha", alpha)
@@ -1485,6 +1527,14 @@ class Widget:
             except Exception:
                 pass
             self._line_cache = self._last_state = self._last_big = None   # 다음 틱에 전부 다시 그림
+        # [v2.12.13] 위젯 창 상태 변화 기록 (30초마다 확인, 바뀐 경우만 기록)
+        try:
+            _now = datetime.now().timestamp()
+            if _now - getattr(self, "_diag_ts", 0.0) >= 30:
+                self._diag_ts = _now
+                self._diag("tick", only_if_changed=True)
+        except Exception:
+            pass
         # [v2.12.9] 바로가기를 다시 눌렀을 때 — 창을 스스로 제자리에 다시 띄운다
         try:
             ev = getattr(self, "_show_event", None)
@@ -2786,7 +2836,7 @@ class SettingsWindow(tk.Toplevel):
                              if len(matches) > 1 else "")
                     self.comci_status.config(
                         text=f"✓ {matches[0]} 선생님 — 주 {n_per}교시 자동 구성! "
-                             f"({picked['region']} {picked['name']}){extra}",
+                             f"({_where(picked, school_typed)}){extra}",
                         fg="#2c6e49")
                 _ui(_apply)
             except Exception as e:
@@ -3448,8 +3498,13 @@ class SettingsWindow(tk.Toplevel):
         self.widget.cfg["neis"] = n_new
         self.widget.cfg["first_run"] = False
         save_config(self.widget.cfg)
-        self.widget.apply_transparency()
-        self.widget.apply_pin()
+        # [v2.12.13] 값이 바뀌었을 때만 위젯 창에 다시 적용 — 학교 정보만 저장해도 매번
+        # 투명도·항상 위를 재적용하다 테두리 없는 위젯이 사라졌다 (학교 노트북 실측, 진단 중)
+        if getattr(self.widget, "_applied_alpha", None) != alpha:
+            self.widget.apply_transparency()
+        if getattr(self.widget, "_applied_pin", None) != self.widget.cfg.get("widget_pinned", True):
+            self.widget.apply_pin()
+        self.widget._diag("save")
         # 학교 정보가 바뀌었으면 오늘 데이터 다시 가져오기
         self.widget._neis_day = None
         self._neis_prewarm()
@@ -3668,6 +3723,7 @@ def main():
                 root.after(6 * 60 * 60 * 1000, _sched_update)
             root.after(10000, _sched_update)
 
+    root.after(3000, lambda: w._diag("start"))
     w.tick()
     root.mainloop()
 

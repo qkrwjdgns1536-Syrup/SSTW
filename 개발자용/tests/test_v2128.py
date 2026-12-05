@@ -405,6 +405,22 @@ _si = _src[_src.index("def _single_instance"):_src.index("def main()")]
 check("중복 실행 시 바깥에서 무조건 SW_RESTORE 를 보내지 않음 (최소화일 때만)",
       "IsIconic" in _si and "_signal_show(k32)" in _si)
 
+# [v2.12.13] [적용] 시 값이 그대로면 투명도·항상 위를 다시 적용하지 않음
+_ap = []
+_o1, _o2 = w.apply_transparency, w.apply_pin
+w.apply_transparency = lambda: _ap.append("alpha")
+w.apply_pin = lambda: _ap.append("pin")
+w._applied_alpha = float(sw.alpha_var.get())
+w._applied_pin = w.cfg.get("widget_pinned", True)
+sw.save()
+check("학교 정보만 저장 → 위젯 창 재적용 없음", _ap == [], _ap)
+sw.alpha_var.set(0.8)
+sw.save()
+check("투명도를 바꿨으면 그때만 재적용", _ap == ["alpha"], _ap)
+w.apply_transparency, w.apply_pin = _o1, _o2
+check("결과 표시: 학교 · 학교코드", st._where({"code": 95021, "name": "학교코드 95021", "region": ""}, "신길중학교")
+      == "신길중학교 · 학교코드 95021", st._where({"code": 95021, "name": "학교코드 95021"}, "신길중학교"))
+
 # 업데이트 상태 글 — 줄바꿈 (잘림 방지)
 check("업데이트 상태 글 줄바꿈", int(sw.update_status.cget("wraplength")) > 0)
 
