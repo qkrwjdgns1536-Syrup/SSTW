@@ -382,11 +382,14 @@ check("같은 학교를 PC 자료 ↔ 서버로 읽어도 내 수업 유지", sw
 check("학교코드 칸: 숫자 코드 표시", st._code_label(38707) == "38707")
 
 # ---------------------------------------------------------------- ⑤ v2.12.9 다시 실행 → 창이 사라지던 버그
-w.root.withdraw()
-w.root.update()
+_calls = []
+_orig_deic = w.root.deiconify
+w.root.deiconify = lambda: _calls.append("deiconify")
 w.bring_to_front()
 w.root.update()
-check("바로가기 다시 누름 → 숨은 위젯이 다시 보임", w.root.winfo_viewable() == 1)
+w.root.deiconify = _orig_deic
+check("이미 보이는 위젯엔 deiconify(=SW_SHOWNORMAL)를 보내지 않음 (사라짐 방지)",
+      _calls == [] and w.root.winfo_viewable() == 1, _calls)
 class _FakeCircle:                      # 동그라미 창은 Windows 전용 투명 기능을 써서 흉내
     def __init__(self, *a, **k): pass
     def destroy(self): pass

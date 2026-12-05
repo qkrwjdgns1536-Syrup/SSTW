@@ -117,6 +117,36 @@ jobs:
           if (-not $alive) { Write-Host "::error::SSTW.exe 가 15초 안에 종료됐어요 (코드 $($p.ExitCode))"; throw "SSTW.exe 가 15초 안에 종료됐어요 (코드 $($p.ExitCode))" }
           if ($text -notmatch "=== start v$env:VER") { Write-Host "::error::앱 시작 기록이 없어요 — 실행 초기에 멈췄을 수 있어요"; throw "앱 시작 기록이 없어요 — 실행 초기에 멈췄을 수 있어요" }
           if ($text -match "\[(main|thread|tk)\]") { Write-Host "::error::실행 중 오류가 기록됐어요"; throw "실행 중 오류가 기록됐어요" }
+      - name: 다시 실행 점검 (바로가기 재실행 시 위젯이 사라지면 안 됨 — v2.12.9 교훈)
+        shell: pwsh
+        working-directory: 개발자용
+        run: |
+          Add-Type @"
+          using System; using System.Runtime.InteropServices;
+          public static class W {
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowW(string c, string t);
+            [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+          }
+          "@
+          $p = Start-Process -FilePath dist\SSTW.exe -PassThru
+          Start-Sleep -Seconds 12
+          $h = [W]::FindWindowW("TkTopLevel", "SSTW")
+          if ($h -eq [IntPtr]::Zero) { Write-Host "::error::위젯 창을 찾지 못했어요"; throw "no window" }
+          $r1 = New-Object W+RECT; [void][W]::GetWindowRect($h, [ref]$r1)
+          Start-Process -FilePath dist\SSTW.exe
+          Start-Sleep -Seconds 5
+          Start-Process -FilePath dist\SSTW.exe
+          Start-Sleep -Seconds 5
+          $r2 = New-Object W+RECT; [void][W]::GetWindowRect($h, [ref]$r2)
+          $vis = [W]::IsWindowVisible($h)
+          Write-Host "전: $($r1.L),$($r1.T)-$($r1.R),$($r1.B)  후: $($r2.L),$($r2.T)-$($r2.R),$($r2.B)  보임: $vis"
+          Get-Process SSTW -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not $vis) { Write-Host "::error::다시 실행 뒤 위젯이 안 보여요"; throw "hidden" }
+          if ($r1.L -ne $r2.L -or $r1.T -ne $r2.T -or $r1.R -ne $r2.R -or $r1.B -ne $r2.B) {
+            Write-Host "::error::다시 실행 뒤 위젯 위치·크기가 바뀌었어요"; throw "moved"
+          }
       - name: 도우미 실행 점검 (콘솔 없는 exe → cmd — v2.12.10 Errno 9 교훈)
         shell: pwsh
         working-directory: 개발자용

@@ -151,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.11"
+APP_VERSION = "2.12.12"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -1216,22 +1216,26 @@ class Widget:
             self.collapse()
 
     def bring_to_front(self):
-        """[v2.12.9] 바로가기를 다시 눌렀을 때 — 위젯을 화면 안 제자리에 다시 보이게 한다
-        (동그라미로 접혀 있으면 펼침). 메모 창도 함께 앞으로."""
+        """바로가기를 다시 눌렀을 때 — 위젯·메모를 맨 앞으로.
+        [v2.12.12 버그 수정] 이미 보이는 창에 deiconify(= Windows SW_SHOWNORMAL)를 부르면
+        테두리 없는 투명 창이 화면에서 사라졌다 (v2.12.9 학교 노트북 실측 — 바깥에서 보내던
+        SW_RESTORE 와 같은 현상). 이제 보이는 창은 올리기(lift)만 하고, 접힌 위젯은 펼친다.
+        숨겨진 창에 대한 deiconify 는 하지 않는다(메모의 접힘은 사용자가 고른 상태)."""
         if self._circle is not None:
             self.restore()
+            return
         try:
-            self.root.deiconify()
-            self._restore_pos()             # 화면 밖으로 나가 있었으면 안으로
+            if self.root.state() == "iconic":      # 정말 최소화된 경우만 (거의 없음)
+                self.root.deiconify()
+                self.apply_transparency()
+                self._restore_pos()
             self.root.lift()
             self.apply_pin()
-            self.root.focus_force()
         except tk.TclError:
             pass
         try:
             for n in list(getattr(self.notes, "windows", []) or []):
-                if n.winfo_exists() and n not in getattr(self.notes, "collapsed", []):
-                    n.deiconify()
+                if n.winfo_exists() and n.state() == "normal":
                     n.lift()
         except Exception:
             pass
