@@ -151,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.14"
+APP_VERSION = "2.12.15"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -969,7 +969,12 @@ class Widget:
         menu = tk.Menu(self.root, tearoff=0, bg=self.scheme["menu_bg"], fg=self.scheme["fg"],
                        activebackground=self.scheme["accent"], activeforeground=self.scheme["on_accent"],
                        bd=0, font=("Segoe UI", 10))
-        if self.cfg.get("update_available"):
+        # [v2.12.15] 이미 그 버전 이상이면 지난 알림 기록 정리 (v2.12.13 업데이트가 v2.12.14 에 남던 문제)
+        _ua = self.cfg.get("update_available")
+        if _ua and updater.version_tuple(_ua) <= updater.version_tuple(APP_VERSION):
+            self.cfg.pop("update_available", None)
+            _ua = None
+        if _ua:
             menu.add_command(label=f"⬆ v{self.cfg['update_available']} 업데이트",
                              command=self.start_update)
             menu.add_separator()
@@ -3742,6 +3747,9 @@ def main():
                 root.after(6 * 60 * 60 * 1000, _sched_update)
             root.after(10000, _sched_update)
 
+    _ua = cfg.get("update_available")
+    if _ua and updater.version_tuple(_ua) <= updater.version_tuple(APP_VERSION):
+        cfg.pop("update_available", None)        # 이미 설치된 버전의 알림 기록 정리
     root.after(3000, lambda: w._diag("start"))
     w.tick()
     root.mainloop()
