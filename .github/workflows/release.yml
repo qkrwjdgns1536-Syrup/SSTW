@@ -1,0 +1,179 @@
+# SSTW 자동 릴리스 — main 에 앱 코드가 들어오면 GitHub 이 알아서
+#   ① 테스트 → ② 버전 정하기(이미 있는 버전이면 끝자리 +1 하고 main 에 기록)
+#   → ③ Windows 에서 SSTW.exe + 설치 파일 빌드 → ④ 최신 릴리스로 등록
+#   → ⑤ jsDelivr 미러(release-mirror 브랜치) 갱신 → ⑥ 옛 릴리스 정리(태그는 남김)
+# 그래서 집·학교 어디서든 README 의 '최신 버전' 링크와 앱 자동 업데이트가 항상 최신을 받는다.
+# 수동 실행: GitHub → Actions → "SSTW 자동 릴리스" → Run workflow
+name: SSTW 자동 릴리스
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "개발자용/app/**"
+      - "개발자용/installer.iss"
+      - "개발자용/SSTW.spec"
+      - "개발자용/assets/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sstw-release
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 테스트 도구 설치
+        run: sudo apt-get update -q && sudo apt-get install -y -q python3-tk xvfb
+      - name: 회귀 테스트 (Linux + Xvfb, Win32 는 흉내)
+        run: |
+          set -e
+          for t in 개발자용/tests/test_*.py; do
+            echo "=== $t"
+            xvfb-run -a /usr/bin/python3 "$t"
+          done
+
+  version:
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 버전 정하기 (이미 릴리스된 버전이면 끝자리 +1)
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cur=$(grep -oP 'APP_VERSION = "\K[0-9]+\.[0-9]+\.[0-9]+' 개발자용/app/schedule_timer.py)
+          ver="$cur"
+          while gh release view "v$ver" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; do
+            IFS=. read -r a b c <<< "$ver"; ver="$a.$b.$((c+1))"
+          done
+          if [ "$ver" != "$cur" ]; then
+            echo "v$cur 는 이미 릴리스됨 → v$ver 로 자동 올림"
+            sed -i "s/APP_VERSION = \"$cur\"/APP_VERSION = \"$ver\"/" 개발자용/app/schedule_timer.py
+            sed -i "s/#define MyAppVersion \"[^\"]*\"/#define MyAppVersion \"$ver\"/" 개발자용/installer.iss
+            git config user.name "sstw-release-bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "v$ver: 자동 버전 올림 (자동 릴리스)"
+            git push origin HEAD:main     # GITHUB_TOKEN 푸시는 워크플로를 다시 부르지 않는다 (무한 반복 없음)
+          fi
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build-release:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VER: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 빌드 도구 (PyInstaller · Inno Setup 6)
+        shell: pwsh
+        run: |
+          python -m pip install --quiet pyinstaller
+          choco upgrade innosetup -y --no-progress     # 없으면 설치, 옛 버전이면 최신(한국어 포함)으로
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\Languages\Korean.isl")) {
+            throw "Inno Setup 에 Korean.isl 이 없어요"
+          }
+      - name: SSTW.exe 빌드
+        shell: pwsh
+        working-directory: 개발자용
+        run: |
+          python gen_ver.py build\file_version.txt
+          python -m PyInstaller --noconfirm --distpath dist --workpath build\pyi SSTW.spec
+          if (-not (Test-Path dist\SSTW.exe)) { throw "SSTW.exe 가 만들어지지 않았어요" }
+          $len = (Get-Item dist\SSTW.exe).Length
+          if ($len -lt 1000000) { throw "SSTW.exe 크기가 이상해요: $len" }
+          Write-Host ("SSTW.exe {0:N1} MB" -f ($len / 1MB))
+      - name: 실행 점검 (켜자마자 죽는 빌드는 릴리스하지 않음 — v2.12.2 교훈)
+        shell: pwsh
+        working-directory: 개발자용
+        run: |
+          $log = Join-Path $env:APPDATA "SSTW\crash.log"
+          if (Test-Path $log) { Remove-Item $log -Force }
+          $p = Start-Process -FilePath dist\SSTW.exe -PassThru
+          Start-Sleep -Seconds 15
+          $alive = -not $p.HasExited
+          if ($alive) { Stop-Process -Id $p.Id -Force }
+          $text = if (Test-Path $log) { Get-Content $log -Raw -Encoding UTF8 } else { "" }
+          Write-Host "--- crash.log ---"; Write-Host $text
+          if (-not $alive) { throw "SSTW.exe 가 15초 안에 종료됐어요 (코드 $($p.ExitCode))" }
+          if ($text -notmatch "=== start v$env:VER") { throw "앱 시작 기록이 없어요 — 실행 초기에 멈췄을 수 있어요" }
+          if ($text -match "\[(main|thread|tk)\]") { throw "실행 중 오류가 기록됐어요" }
+      - name: 설치 파일 빌드
+        shell: pwsh
+        working-directory: 개발자용
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup 실패" }
+          # 설치 파일 이름 규칙: SSTW-setup-v{버전}.exe (ASCII, 'setup' 포함 — 개발자용/README.md 체크리스트)
+          Move-Item ..\SSTW-setup.exe "..\SSTW-setup-v$env:VER.exe" -Force
+      - name: 릴리스 노트 (README 변경 이력에서)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, re
+          ver = os.environ["VER"]
+          txt = open("README.md", encoding="utf-8").read()
+          m = re.search(r"^\| " + re.escape(ver) + r" \| (.+?) \|\s*$", txt, re.M)
+          body = m.group(1) if m else "버그 수정 및 개선"
+          body += ("\n\n### 설치\n아래 **Assets** 에서 `SSTW-setup-v" + ver + ".exe` 를 내려받아 실행하세요.\n"
+                   "이미 설치돼 있으면 앱이 알아서 업데이트해요 (`SSTW.exe` 는 자동 업데이트용 파일).")
+          open("release_notes.md", "w", encoding="utf-8").write(body)
+          PY
+      - name: GitHub 릴리스 등록 (최신)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          gh release create "v$VER" \
+            "개발자용/dist/SSTW.exe" "SSTW-setup-v$VER.exe" \
+            --target "${{ needs.version.outputs.sha }}" \
+            --title "v$VER" --notes-file release_notes.md --latest
+      - name: jsDelivr 미러 갱신 (github.com 이 막힌 학교용)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          tmp=$(mktemp -d)
+          cp 개발자용/dist/SSTW.exe "$tmp/SSTW.bin"      # .exe 는 jsDelivr 가 막아서 .bin
+          echo "$VER" > "$tmp/version.txt"
+          cd "$tmp"
+          git init -q
+          git checkout -q --orphan release-mirror
+          git add -f SSTW.bin version.txt
+          git -c user.name=sstw-release-bot -c user.email=sstw@local commit -q -m "release mirror v$VER"
+          git push -f -q "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" release-mirror
+          curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@release-mirror/SSTW.bin" >/dev/null || true
+          curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@release-mirror/version.txt" >/dev/null || true
+      - name: 옛 릴리스 정리 (항상 최신 하나만 — 태그는 보관)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list -R "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' |
+          while read -r t; do
+            if [ "$t" != "v$VER" ]; then
+              echo "정리: $t"
+              gh release delete "$t" -R "$GITHUB_REPOSITORY" --yes || true
+            fi
+          done

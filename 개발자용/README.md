@@ -46,7 +46,22 @@ build.bat
 - 필요 도구: Python, `pip install pyinstaller`, [Inno Setup 6](https://jrsoftware.org/isdl.php)
 - 설정 파일 위치: `%APPDATA%\ScheduleTimerWidget\config.json`
 
-## 릴리스 체크리스트 (꼭 지키기 — v2.12.3 에서 어겨 설치 링크 404·자동 업데이트 중단)
+## 릴리스 — 자동 (GitHub Actions, `.github/workflows/release.yml`)
+
+**main 에 앱 코드(`개발자용/app/**`, `installer.iss`, `SSTW.spec`, `assets/**`)가 들어오면 자동으로 릴리스돼요.**
+집·학교 어디서 고쳐도 GitHub 에 올리기만 하면 끝 — PC 에서 빌드할 필요 없음.
+
+1. 회귀 테스트(`개발자용/tests/test_*.py`, Linux+Xvfb) — 실패하면 릴리스 안 함
+2. 버전: `APP_VERSION` 이 아직 릴리스 안 된 버전이면 그대로, 이미 있으면 끝자리 +1 해서 main 에 자동 커밋
+3. Windows 서버에서 PyInstaller(`SSTW.spec`) → **실행 점검**(15초 켜 두고 crash.log 확인 — 켜자마자 죽는 빌드 차단) → Inno Setup
+4. 최신 릴리스 등록(에셋 2개, 아래 규칙) + 릴리스 노트는 README 변경 이력의 그 버전 줄
+5. jsDelivr 미러(`release-mirror` 브랜치) 갱신 — github.com 이 막힌 학교용
+6. 옛 릴리스 정리(항상 최신 하나만, 태그는 보관)
+
+수동 실행: GitHub → Actions → "SSTW 자동 릴리스" → Run workflow.
+변경 이력은 README.md 버전 표에 `| 버전 | 내용 |` 줄로 먼저 적어 두면 릴리스 노트가 된다.
+
+### 릴리스 에셋 규칙 (워크플로가 지킴 — 수동으로 올릴 때도 꼭 — v2.12.3 에서 어겨 설치 링크 404·자동 업데이트 중단)
 
 릴리스 에셋은 **딱 두 개**, 이름을 정확히:
 
@@ -57,6 +72,6 @@ build.bat
 
 - 설치 파일 이름에는 반드시 `setup` 이 들어가야 한다 (앱 실행 파일과 헷갈리면 업데이트가 설치 프로그램을 앱 자리에 덮어쓴다).
 - 파일 이름은 ASCII 만 (한글 파일명은 GitHub 에서 깨진다).
-- 릴리스 후 `python mirror_push.py dist\SSTW.exe {버전}` (jsDelivr 미러 — 학교망 업데이트용).
+- (수동 릴리스일 때만) 릴리스 후 `python mirror_push.py dist\SSTW.exe {버전}` (jsDelivr 미러 — 학교망 업데이트용).
 - 확인: README 링크로 들어가 설치 파일이 보이는지, `https://github.com/qkrwjdgns1536-Syrup/SSTW/releases/latest/download/SSTW.exe` 가 받아지는지.
 
