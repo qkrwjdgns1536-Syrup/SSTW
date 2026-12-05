@@ -151,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.9"
+APP_VERSION = "2.12.10"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -1097,7 +1097,7 @@ class Widget:
                     _m, tweek, _mi = comci.teacher_week(cd, n["teacher"])
                     tchg = comci.changed_week(cd, n["teacher"])   # 변경 교시 (데이터 내장)
                     if tweek:
-                        tsrc = "comci"
+                        tsrc = "comci-" + (comci.LAST_SOURCE or "")   # 서버↔PC 자료 전환은 '변경' 아님
                     else:
                         tweek = None
                 except Exception:
@@ -1142,7 +1142,8 @@ class Widget:
             # 소스 표식 포함 — 소스 전환(컴시간↔NEIS)은 변경이 아니라 다른 기준이므로 강조 X
             who = "%s|%s|%s" % (ne.get("teacher_raw") or "", ne.get("teacher") or "", tsrc)
             if tweek:
-                self._tt_changed = tw_detect_changes(tweek, who)
+                # [v2.12.10] 데이터 변경 + 기존 시간표 대비 교체(그 주 동안) 모두 강조 (사용자 요청)
+                self._tt_changed = tw_detect_changes(tweek, who) | set(tchg or ())
             # tweek 가 없어도 기존 강조를 유지한다 — 다음 주 시간표로 바뀌기 전까지 계속 (사용자 요청)
         if data:
             try:
@@ -1859,6 +1860,8 @@ class NeisWindow(tk.Toplevel):
                 if mine_mode:
                     its = [(subj, cls) for pp, subj, cls in dd if _as_int(pp) == p]
                     txt = _merge_period(its)       # 남는 게 여럿이면 한 줄 병합
+                    if chg and not txt:
+                        txt = "(빠짐)"               # 교체로 내 수업이 빠진 칸
                 else:
                     txt = dd.get(p, "") or dd.get(str(p), "")
                 # 지금 교시 = 배경 강조 (사용자 요청: 목요일 3교시면 딱 그 칸)
@@ -1867,7 +1870,7 @@ class NeisWindow(tk.Toplevel):
                          font=("Segoe UI", 8, "bold") if (chg or now_hi) else ("Segoe UI", 8),
                          wraplength=80,
                          justify="center",
-                         bg=c["accent"] if now_hi else c["bg"],
+                         bg=c["accent"] if now_hi else (c["track"] if chg else c["bg"]),
                          fg=c["on_accent"] if now_hi else (c["accent"] if chg else c["fg"]),
                          padx=1, pady=2).grid(row=row, column=ci, sticky="nsew",
                                               padx=1, pady=1)
@@ -1894,7 +1897,7 @@ class NeisWindow(tk.Toplevel):
         self.geometry(f"{self._win_w}x{max(240, min(340, need))}")
         extra = ""
         if mine_mode and getattr(w, "_tt_changed", None):
-            extra = f" · ★ 변경 {len(w._tt_changed)}곳"
+            extra = f" · ★ 변경·교체 {len(w._tt_changed)}곳"
         self.hint.config(text=f"{n.get('name', '')} · " +
                               ("내 수업" if mine_mode else
                                f"{n.get('grade', '')}학년 {n.get('cls', '')}반") + extra)
@@ -2757,9 +2760,15 @@ class SettingsWindow(tk.Toplevel):
                     # 위젯 시간표에 즉시 반영 — 자동 구성 직후 시간표가 바로 뜨도록 (사용자 제보: 빈 시간표)
                     wk = {d: sorted((_as_int(p), str(s), str(c)) for p, s, c in (rows or []))
                           for d, rows in (week or {}).items()}
-                    who = "%s|%s|comci" % (ne.get("teacher_raw") or "", ne.get("teacher") or "")
+                    who = "%s|%s|comci-%s" % (ne.get("teacher_raw") or "", ne.get("teacher") or "",
+                                              data.get("_source") or "web")
                     self.widget._teacher_week = wk
-                    self.widget._tt_changed = tw_detect_changes(wk, who)
+                    # [v2.12.10] 기존 시간표에서 바뀐(교체) 칸도 그 주 동안 강조 (사용자 요청)
+                    try:
+                        swap = set(comci.changed_week(data, matches[0]))
+                    except Exception:
+                        swap = set()
+                    self.widget._tt_changed = tw_detect_changes(wk, who) | swap
                     self.widget._last_state = None
                     self.widget._line_cache = None
                     for win in (self.widget._tt_win, self.widget._meal_win):
@@ -2784,30 +2793,74 @@ class SettingsWindow(tk.Toplevel):
     def _comci_cached(self, school):
         """조회용 데이터 — 실행 중에만 임시 보관 (반복 클릭이 서버를 막는 문제 방지).
         종료되면 사라진다 — 이름·명단은 디스크에 저장하지 않음 (사용자 원칙).
-        school: 학교명(str) 또는 검색 결과 항목(dict — NEIS 결과가 섞여도 컴시간 코드를 자동으로 다시 찾는다)."""
+        school: 학교명(str) 또는 검색 결과 항목(dict — NEIS 결과가 섞여도 컴시간 코드를 자동으로 다시 찾는다).
+
+        [v2.12.10 사용자 요청] ① 컴시간 서버에서 학교코드를 찾아 그 코드로 (다른 학교·집에서도
+        필요하므로 코드 우선) ② 안 되면 이 PC의 컴시간알리미 자료. 서버가 실패하면 10분 동안은
+        바로 ②로 (학교망에서 매번 오래 기다리지 않게)."""
         import comci
-        # [v2.12.8] ① 이 PC의 컴시간알리미 시간표 파일 — 네트워크가 필요 없어 학교망에서도 된다.
-        #   (학교 노트북 실측: comci.net:4082 는 막혔지만 컴시간알리미는 매일 자료를 받아 둔다)
+        known = self._known_comci_code(school)
+        if isinstance(school, dict):
+            key = str(school.get("code") if school.get("code") not in (None, "alrimi")
+                      else school.get("name") or "")
+        else:
+            key = str(school)
+        cache = getattr(self, "_comci_cache", None)
+        if cache and cache[0] == key:
+            return cache[1], cache[2]
+        last_err = None
+        if not comci.web_down():
+            try:
+                h, data = self._comci_web(school, known)
+                if data:
+                    self._comci_cache = (key, h, data)
+                    return h, data
+            except Exception as e:
+                last_err = e
+                comci.mark_web_down()
         local = comci.local_available()
         if local and local.get("AUD886"):
             import alrimi
             h = alrimi.school_entry(local)
-            self._comci_cache = ("alrimi", h, local)
+            if known:
+                h = dict(h, code=int(known))      # 코드는 알고 있으면 그대로 — 저장·다른 PC용
+            self._comci_cache = (key, h, local)
             return h, local
-        if isinstance(school, dict):
-            code = school.get("code")
-            name = str(school.get("name") or "")
-            if isinstance(code, int) and not school.get("org"):
-                key, hits = str(code), [school]      # 이미 컴시간 코드
-            else:
-                # NEIS 검색 결과(7자리 코드) — 컴시간 코드를 자동 탐색 (사용자 제보 버그의 뿌리)
-                key, hits = name, comci.school_search(name)[:4]
+        if last_err:
+            raise last_err
+        if comci.web_down():
+            raise RuntimeError("컴시간 서버에 연결하지 못했어요")
+        return None, None
+
+    def _known_comci_code(self, school=None):
+        """이미 아는 컴시간 학교코드 (숫자) — 입력칸·검색 결과·저장된 설정 순."""
+        ne = self.widget.cfg.get("neis") or {}
+        sname = (school.get("name") if isinstance(school, dict) else str(school or "")) or ""
+        same = not sname or sname == ne.get("name") or sname.startswith("학교코드")
+        for v in ((school or {}).get("code") if isinstance(school, dict) and not
+                  (school or {}).get("org") else None,
+                  (self.school_code_var.get().strip() if hasattr(self, "school_code_var") else ""),
+                  # 저장된 코드는 '같은 학교'일 때만 (다른 학교를 고르면 그 학교 코드를 새로 찾는다)
+                  ne.get("comci_school") if same else None):
+            if v is not None and str(v).strip().isdigit():
+                return int(str(v).strip())
+        return None
+
+    def _comci_web(self, school, known=None):
+        """컴시간 서버 — 학교코드로 바로, 없으면 이름으로 찾아 (NEIS 지역과 맞는 학교 우선)."""
+        import comci
+        if known:
+            hits = [{"code": int(known), "name": (school.get("name") if isinstance(school, dict)
+                                                  else str(school or "")) or f"학교코드 {known}",
+                     "region": ""}]
         else:
-            key = str(school)
-            hits = comci.school_search(key)[:4]
-        cache = getattr(self, "_comci_cache", None)
-        if cache and cache[0] == key:
-            return cache[1], cache[2]
+            name = str(school.get("name") if isinstance(school, dict) else school or "")
+            region = str(school.get("region") or "") if isinstance(school, dict) else ""
+            hits = comci.school_search(name)[:6]
+            # 동명 학교 — NEIS 지역(예: 서울특별시)과 앞 두 글자가 같은 학교를 먼저 (경기 신길중 오선택 방지)
+            hits.sort(key=lambda h: (h.get("name") != name,
+                                     not (region and str(h.get("region", ""))[:2] == region[:2])))
+            hits = hits[:4]
         last_err = None
         for h in hits:
             try:
@@ -2816,7 +2869,7 @@ class SettingsWindow(tk.Toplevel):
                 last_err = e
                 continue
             if data.get("AUD886"):
-                self._comci_cache = (key, h, data)
+                data["_source"] = "web"
                 return h, data
         if last_err:
             raise last_err
@@ -3120,9 +3173,12 @@ class SettingsWindow(tk.Toplevel):
     def _reset_mine_if_school_changed(self, code):
         """학교가 바뀌면 이전 학교의 내 수업을 모두 초기화. 같은 학교 재검색은 유지."""
         code = str(code or "")
-        if not code or code == str(getattr(self, "_last_comci_code", "")):
+        last = str(getattr(self, "_last_comci_code", ""))
+        if not code or code == last:
             return
         self._last_comci_code = code
+        if "alrimi" in (code, last):
+            return     # 같은 학교를 서버/PC 자료로 번갈아 읽은 것 — 내 수업 유지
         try:
             self._clear_mine()
         except Exception:
@@ -3169,7 +3225,8 @@ class SettingsWindow(tk.Toplevel):
         hit = self._picked_school()
         if not hit:
             return
-        self.comci_status.config(text="학교 시간표를 준비하는 중…", fg="#5a5f6e")
+        self.comci_status.config(text="컴시간 서버에서 학교코드를 찾는 중… (안 되면 이 PC의 컴시간알리미 자료로)",
+                                 fg="#5a5f6e")
 
         def _ui(fn):
             try:
@@ -3205,9 +3262,11 @@ class SettingsWindow(tk.Toplevel):
                     self._teacher_entry.configure(values=names[:300])
                 if subs and hasattr(self, "_subj_box"):
                     self._subj_box.configure(values=["전체"] + subs)
-                src = (" · 이 PC의 컴시간알리미 자료" + (f" ({data.get('_saved', '')[:10]} 저장)"
-                                                      if data.get("_saved") else "")
-                       if data.get("_source") == "alrimi" else "")
+                if data.get("_source") == "alrimi":
+                    src = (" · 컴시간 서버 연결 안 됨 → 이 PC의 컴시간알리미 자료"
+                           + (f" ({data.get('_saved', '')[:10]} 저장)" if data.get("_saved") else ""))
+                else:
+                    src = f" · 컴시간 서버 (학교코드 {_h.get('code')})"
                 self.comci_status.config(
                     text=f"✓ 준비 완료 — 이름 {len(names)}명 중에서 고르거나 입력해 주세요{src}",
                     fg="#2c6e49")

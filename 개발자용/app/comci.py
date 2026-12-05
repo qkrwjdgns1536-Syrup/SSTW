@@ -61,7 +61,8 @@ def _session(force=False):
     """토큰 + AES 키 + XOR 키 — 매번 페이지에서 추출(방식이 바뀌어도 적응)."""
     if not force and _CACHE["token"]:
         return _CACHE["token"], _CACHE["aes"], _CACHE["xor"]
-    raw = _urlopen(BASE + "/st", timeout_ms=_TIMEOUT_MS, agent=_UA, extra_headers=_HDRS)
+    # 첫 페이지는 작다 — 막힌 학교망에서 오래 기다리지 않게 8초 (이후 요청은 18초)
+    raw = _urlopen(BASE + "/st", timeout_ms=8000, agent=_UA, extra_headers=_HDRS)
     html = raw.decode("euc-kr", "replace")
     m = re.search(r"__HourRequestToken='([0-9A-Fa-f]+)'", html)
     if not m:
@@ -537,11 +538,37 @@ def changed_week(data, name):
         if marked or (old is not None and old != got) or (old is None and data.get("_ref_full")):
             ymd = (mon + datetime.timedelta(days=d - 1)).strftime("%Y%m%d")
             out.add((ymd, p))
+    # [v2.12.10] 원래 내 수업이었는데 교체로 빠진 칸도 변경 (그 칸에 '빠짐' 표시)
+    for (g, c, d, p), v in _grid_cells(ref):
+        old = _cell(v, bunri)
+        if not old or old[0] not in tidx:
+            continue
+        try:
+            now = _cell(grid[g][c][d][p], bunri)
+        except (IndexError, KeyError, TypeError):
+            now = None
+        if now != old:
+            ymd = (mon + datetime.timedelta(days=d - 1)).strftime("%Y%m%d")
+            out.add((ymd, p))
     return out
 
 
-# -- 이 PC의 컴시간알리미 자료 우선 (학교망 차단 해소) -------------------------
-LAST_SOURCE = ""      # "alrimi" | "web" — 화면 안내용
+# -- 학교코드(컴시간 서버) 먼저, 안 되면 이 PC의 컴시간알리미 자료 ----------------
+# [v2.12.10 사용자 요청] 다른 학교·집에서도 쓰려면 결국 학교코드가 필요하므로
+#   ① 컴시간 서버(학교코드)  ② 실패하면 이 PC의 컴시간알리미 파일(학교망 차단 대비).
+#   서버가 한 번 실패하면 10분 동안은 바로 ②로 — 학교망에서 매번 오래 기다리지 않게.
+import time as _time
+
+LAST_SOURCE = ""      # "web" | "alrimi" — 화면 안내·변경 강조 구분용
+_WEB = {"down_until": 0.0}
+
+
+def web_down():
+    return _time.time() < _WEB["down_until"]
+
+
+def mark_web_down(sec=600):
+    _WEB["down_until"] = _time.time() + sec
 
 
 def _local():
@@ -558,15 +585,28 @@ def local_available():
 
 
 def fetch_best(code=None):
-    """교사 시간표 자료 — ① 이 PC의 컴시간알리미 파일(네트워크 불필요, 학교망 OK)
-    ② 컴시간 웹 서버(comci.net:4082). 둘 다 안 되면 예외."""
+    """교사 시간표 자료 — ① 학교코드로 컴시간 서버  ② 이 PC의 컴시간알리미 파일."""
     global LAST_SOURCE
+    code = str(code or "").strip()
+    err = None
+    if code.isdigit() and not web_down():
+        try:
+            j = fetch_timetable(int(code))
+            if j.get("AUD886"):
+                LAST_SOURCE = "web"
+                return j
+        except Exception as e:
+            err = e
+            mark_web_down()
     d = _local()
     if d and d.get("AUD886"):
         LAST_SOURCE = "alrimi"
         return d
-    if code in (None, "", "alrimi"):
-        raise RuntimeError("이 PC에서 컴시간알리미 시간표 파일을 찾지 못했어요")
-    j = fetch_timetable(code)
-    LAST_SOURCE = "web"
-    return j
+    if code.isdigit() and err is None and web_down():
+        # 최근 실패로 건너뛰었는데 PC 자료도 없다 — 한 번은 직접 시도
+        j = fetch_timetable(int(code))
+        LAST_SOURCE = "web"
+        return j
+    if err is not None:
+        raise err
+    raise RuntimeError("학교코드가 없고, 이 PC에서 컴시간알리미 시간표 파일도 찾지 못했어요")

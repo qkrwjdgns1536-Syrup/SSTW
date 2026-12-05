@@ -157,8 +157,27 @@ try:
     comci._session(force=True)
 except Exception:
     pass
-check("컴시간 웹 요청 = 브라우저 User-Agent + 18초", "Mozilla/5.0" in (seen.get("agent") or "")
-      and seen.get("timeout_ms") == 18000, seen)
+check("컴시간 웹 요청 = 브라우저 User-Agent (첫 페이지 8초 — 막힌 학교망에서 오래 안 기다림)",
+      "Mozilla/5.0" in (seen.get("agent") or "") and seen.get("timeout_ms") == 8000, seen)
+
+# [v2.12.10] 학교코드(서버) 먼저 → 안 되면 PC 자료, 실패하면 10분간 바로 PC 자료
+comci._WEB["down_until"] = 0
+_net.clear()
+comci.fetch_timetable = lambda code: _net.append(code) or {"AUD886": ["", "웹"]}
+check("학교코드가 있으면 서버 먼저 (PC 자료가 있어도)",
+      comci.fetch_best(38707).get("AUD886") == ["", "웹"] and comci.LAST_SOURCE == "web" and _net == [38707])
+def _boom(code):
+    _net.append(code)
+    raise RuntimeError("blocked")
+comci.fetch_timetable = _boom
+_net.clear()
+check("서버 실패 → PC 자료로", comci.fetch_best(38707).get("_source") == "alrimi" and comci.web_down())
+comci.fetch_best(38707)
+check("실패 후 10분 동안은 서버를 다시 기다리지 않음", _net == [38707], _net)
+comci._WEB["down_until"] = 0
+comci.fetch_timetable = _orig_ft
+check("교체로 빠진 칸도 변경 (월1 → 월3 이동: 월1·월3 둘 다)",
+      {("20261130", 1), ("20261130", 3)} <= comci.changed_week(d2, "김수학"), comci.changed_week(d2, "김수학"))
 
 
 # ---------------------------------------------------------------- ② 업데이트
@@ -336,6 +355,31 @@ sw.save()
 ne = w.cfg.get("neis") or {}
 check("학교를 고른 채 [적용]해도 교사 이름·컴시간 정보 유지",
       ne.get("teacher") == "김수학" and ne.get("comci_school") == "alrimi", ne)
+
+# [v2.12.10] 설정: 학교코드 먼저, 안 되면 알리미
+sw._comci_cache = None
+comci._WEB["down_until"] = 0
+sw._comci_web = lambda school, known=None: ({"code": 38707, "name": "테스트중학교", "region": "서울"},
+                                           {"AUD886": ["", "김수학"], "_source": "web"})
+h, data = sw._comci_cached({"code": "7041263", "name": "다른중학교", "org": "B10", "region": "서울특별시"})
+check("설정: 서버에서 학교코드를 찾으면 그 코드로", h["code"] == 38707 and data["_source"] == "web", h)
+sw._comci_cache = None
+def _fail(*a, **k):
+    raise RuntimeError("blocked")
+sw._comci_web = _fail
+w.cfg["neis"] = {"name": "테스트중학교", "comci_school": 38707}
+h, data = sw._comci_cached({"code": "7041263", "name": "테스트중학교", "org": "B10"})
+check("서버가 막히면 PC 자료 + 알고 있던 학교코드 유지", data.get("_source") == "alrimi" and h["code"] == 38707, h)
+sw._comci_cache = None
+comci._WEB["down_until"] = 0
+h, data = sw._comci_cached({"code": "9999999", "name": "다른중학교", "org": "B10"})
+check("다른 학교를 고르면 예전 학교코드를 쓰지 않음", h["code"] == "alrimi", h)
+comci._WEB["down_until"] = 0
+sw._last_comci_code = "alrimi"
+sw._mine_items = [("1", "1", "수학")]
+sw._reset_mine_if_school_changed(38707)
+check("같은 학교를 PC 자료 ↔ 서버로 읽어도 내 수업 유지", sw._mine_items == [("1", "1", "수학")])
+check("학교코드 칸: 숫자 코드 표시", st._code_label(38707) == "38707")
 
 # ---------------------------------------------------------------- ⑤ v2.12.9 다시 실행 → 창이 사라지던 버그
 w.root.withdraw()
