@@ -151,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.10"
+APP_VERSION = "2.12.11"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -3615,7 +3615,21 @@ def _single_instance():
         pass
 
 
+def _selftest_spawn():
+    """빌드 점검용 (CI) — 콘솔 없는 exe 에서 도우미(cmd)를 실제로 띄울 수 있는지.
+    성공하면 cmd 가 %TEMP%\\sstw_spawn_ok.txt 를 만든다."""
+    out = os.path.join(os.environ.get("TEMP") or ".", "sstw_spawn_ok.txt")
+    try:
+        updater._spawn_hidden(["cmd", "/c", "echo ok>" + '"' + out + '"'])
+    except Exception as ex:
+        with open(out + ".err", "w", encoding="utf-8") as f:
+            f.write(repr(ex))
+
+
 def main():
+    if "--selftest-spawn" in sys.argv:
+        _selftest_spawn()
+        return
     _install_crash_log()
     _single_instance()
     migrate_config_dir()

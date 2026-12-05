@@ -117,6 +117,17 @@ jobs:
           if (-not $alive) { throw "SSTW.exe 가 15초 안에 종료됐어요 (코드 $($p.ExitCode))" }
           if ($text -notmatch "=== start v$env:VER") { throw "앱 시작 기록이 없어요 — 실행 초기에 멈췄을 수 있어요" }
           if ($text -match "\[(main|thread|tk)\]") { throw "실행 중 오류가 기록됐어요" }
+      - name: 도우미 실행 점검 (콘솔 없는 exe → cmd — v2.12.10 Errno 9 교훈)
+        shell: pwsh
+        working-directory: 개발자용
+        run: |
+          $ok = Join-Path $env:TEMP "sstw_spawn_ok.txt"
+          Remove-Item $ok, "$ok.err" -ErrorAction SilentlyContinue
+          Start-Process -FilePath dist\SSTW.exe -ArgumentList "--selftest-spawn" -Wait
+          Start-Sleep -Seconds 3
+          if (Test-Path "$ok.err") { Get-Content "$ok.err"; throw "도우미 실행 실패" }
+          if (-not (Test-Path $ok)) { throw "도우미(cmd)가 실행되지 않았어요" }
+          Write-Host "도우미 실행 OK"
       - name: 설치 파일 빌드
         shell: pwsh
         working-directory: 개발자용

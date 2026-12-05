@@ -118,6 +118,7 @@ def _gh(args):
     업데이트 확인이 실패하던 근본 원인 수정)"""
     try:
         r = subprocess.run(["gh"] + args, capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL,       # 콘솔 없는 앱에서 Errno 9 방지
                            encoding="utf-8", errors="replace",
                            creationflags=CREATE_NO_WINDOW, timeout=90)
         return r.stdout if r.returncode == 0 else None
@@ -420,7 +421,7 @@ def apply_update(new_exe):
         os.replace(staged, cur)
         # [v2.12.8] '--after-update' — 새 프로세스가 아직 살아 있는 옛 창을 '이미 실행 중'으로
         # 보고 스스로 꺼지던 경쟁 상태 방지 (옛 프로세스가 끝날 때까지 기다렸다 시작한다)
-        subprocess.Popen([cur, "--after-update"], creationflags=CREATE_NO_WINDOW)
+        _spawn_hidden([cur, "--after-update"])
         return True
     except Exception as ex:
         global LAST_ERROR
@@ -433,6 +434,28 @@ def apply_update(new_exe):
         except Exception:
             pass
         return False
+
+
+def _spawn_hidden(args):
+    """창 없이 다른 프로그램 실행.
+    [v2.12.11 버그 수정] 콘솔이 없는 앱(SSTW)에서 subprocess 를 표준 입출력 지정 없이 부르면
+    Windows 에서 '[Errno 9] Bad file descriptor' 로 실패했다 (학교 노트북 실측) —
+    입출력을 모두 DEVNULL 로 주고, 그래도 안 되면 ShellExecuteW(숨김)로 실행한다."""
+    try:
+        subprocess.Popen(args, creationflags=CREATE_NO_WINDOW, close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+        return
+    except OSError:
+        pass
+    exe, params = args[0], subprocess.list2cmdline(args[1:])
+    sh = ctypes.windll.shell32
+    sh.ShellExecuteW.restype = ctypes.c_void_p
+    sh.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                 wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int]
+    r = sh.ShellExecuteW(None, "open", exe, params, None, 0)      # SW_HIDE
+    if not r or int(r) <= 32:
+        raise OSError(f"실행 실패 ({exe})")
 
 
 def _swap_after_exit(cur, staged):
@@ -464,8 +487,7 @@ def _swap_after_exit(cur, staged):
         ]
         with open(script, "w", encoding="utf-8") as f:
             f.write("\r\n".join(lines) + "\r\n")
-        subprocess.Popen(["cmd", "/c", script], creationflags=CREATE_NO_WINDOW,
-                         close_fds=True)
+        _spawn_hidden(["cmd", "/c", script])
         return True
     except Exception as ex:
         global LAST_ERROR
