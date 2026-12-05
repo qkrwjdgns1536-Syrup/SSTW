@@ -360,11 +360,12 @@ def _split_fields(j):
             "grid_ref": ref, "week_base": week_base}
 
 
-def fetch_timetable(code):
-    """학교 시간표 (구조 기반 파싱 — 필드명 회전에 안 깨짐, 구조 기반 방식)."""
+def fetch_timetable(code, week=1):
+    """학교 시간표 (구조 기반 파싱 — 필드명 회전에 안 깨짐, 구조 기반 방식).
+    week: 컴시간 주 선택 번호 (기본 1 = 서버 기준 이번 주)."""
     token, aes, xor_key = _session()
     pr = _CACHE.get("proto") or {}
-    j = _cmd_json(f"{pr.get('tp', '46548_')}{int(code)}_0_1_{pr.get('suf', '5141')}",
+    j = _cmd_json(f"{pr.get('tp', '46548_')}{int(code)}_0_{int(week)}_{pr.get('suf', '5141')}",
                   token, aes, xor_key)
     dec = _Dec(xor_key)
     # 문자열 필드 디코딩 (암호문 아니면 원문 유지)
@@ -584,24 +585,63 @@ def local_available():
     return _local()
 
 
+def target_monday(today=None):
+    """화면에 보여 줄 학교 주의 월요일 'YYYY-MM-DD' (일요일이면 다음 주 — NEIS 와 같은 규칙)."""
+    d = today or datetime.date.today()
+    mon = d - datetime.timedelta(days=d.weekday())
+    if d.weekday() == 6:
+        mon += datetime.timedelta(days=7)
+    return mon.isoformat()
+
+
+def fetch_week_matched(code, today=None):
+    """[v2.12.16] 서버의 '이번 주'가 화면의 주와 다를 수 있다 (토요일에 서버가 다음 주를 줌 —
+    학교 노트북 실측: '이번 주 시간표가 아직 없어요'). 맞는 주를 찾을 때까지 다른 주 번호도
+    시도한다. 반환: (data, 맞았는지)."""
+    want = target_monday(today)
+    first = None
+    for wk in (1, 0, 2, 3):
+        try:
+            j = fetch_timetable(code, wk)
+        except Exception:
+            if first is None and wk == 1:
+                raise
+            continue
+        if not j.get("AUD886"):
+            continue
+        if first is None:
+            first = j
+        if str(j.get("OOR450") or "") == want:
+            return j, True
+        if not j.get("OOR450"):
+            return j, True          # 주 정보가 없는 형식 — 그대로 사용
+    return first, False
+
+
 def fetch_best(code=None):
     """교사 시간표 자료 — ① 학교코드로 컴시간 서버  ② 이 PC의 컴시간알리미 파일."""
     global LAST_SOURCE
     code = str(code or "").strip()
     err = None
+    web = None
     if code.isdigit() and not web_down():
         try:
-            j = fetch_timetable(int(code))
-            if j.get("AUD886"):
-                LAST_SOURCE = "web"
-                return j
+            j, ok = fetch_week_matched(int(code))
+            if j and j.get("AUD886"):
+                if ok:
+                    LAST_SOURCE = "web"
+                    return j
+                web = j             # 다른 주 — PC 자료에 맞는 주가 있으면 그쪽을 쓴다
         except Exception as e:
             err = e
             mark_web_down()
     d = _local()
-    if d and d.get("AUD886"):
+    if d and d.get("AUD886") and (web is None or d.get("OOR450") == target_monday()):
         LAST_SOURCE = "alrimi"
         return d
+    if web is not None:
+        LAST_SOURCE = "web"
+        return web
     if code.isdigit() and err is None and web_down():
         # 최근 실패로 건너뛰었는데 PC 자료도 없다 — 한 번은 직접 시도
         j = fetch_timetable(int(code))

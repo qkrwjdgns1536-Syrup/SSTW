@@ -151,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.15"
+APP_VERSION = "2.12.16"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -2923,12 +2923,16 @@ class SettingsWindow(tk.Toplevel):
         last_err = None
         for h in hits:
             try:
-                data = comci.fetch_timetable(h["code"])
+                data, ok = comci.fetch_week_matched(h["code"])   # 화면과 같은 주로 (토요일 문제)
             except Exception as e:
                 last_err = e
                 continue
-            if data.get("AUD886"):
+            if data and data.get("AUD886"):
                 data["_source"] = "web"
+                if not ok:
+                    local = comci.local_available()
+                    if local and local.get("OOR450") == comci.target_monday():
+                        return dict(h), local       # 코드는 서버에서, 이번 주 자료는 PC 에서
                 return h, data
         if last_err:
             raise last_err

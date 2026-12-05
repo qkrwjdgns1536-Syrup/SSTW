@@ -136,7 +136,7 @@ check("fetch_best — 이 PC 자료 우선 (네트워크 안 씀)",
       comci.fetch_best(12345).get("_source") == "alrimi" and comci.LAST_SOURCE == "alrimi")
 _net = []
 _orig_ft = comci.fetch_timetable
-comci.fetch_timetable = lambda code: _net.append(code) or {"AUD886": ["", "웹"]}
+comci.fetch_timetable = lambda code, week=1: _net.append(code) or {"AUD886": ["", "웹"]}
 _orig_local = comci._local
 comci._local = lambda: None
 check("PC 자료가 없으면 웹으로", comci.fetch_best(777).get("AUD886") == ["", "웹"] and _net == [777])
@@ -163,10 +163,10 @@ check("컴시간 웹 요청 = 브라우저 User-Agent (첫 페이지 8초 — �
 # [v2.12.10] 학교코드(서버) 먼저 → 안 되면 PC 자료, 실패하면 10분간 바로 PC 자료
 comci._WEB["down_until"] = 0
 _net.clear()
-comci.fetch_timetable = lambda code: _net.append(code) or {"AUD886": ["", "웹"]}
+comci.fetch_timetable = lambda code, week=1: _net.append(code) or {"AUD886": ["", "웹"]}
 check("학교코드가 있으면 서버 먼저 (PC 자료가 있어도)",
       comci.fetch_best(38707).get("AUD886") == ["", "웹"] and comci.LAST_SOURCE == "web" and _net == [38707])
-def _boom(code):
+def _boom(code, week=1):
     _net.append(code)
     raise RuntimeError("blocked")
 comci.fetch_timetable = _boom
@@ -174,6 +174,23 @@ _net.clear()
 check("서버 실패 → PC 자료로", comci.fetch_best(38707).get("_source") == "alrimi" and comci.web_down())
 comci.fetch_best(38707)
 check("실패 후 10분 동안은 서버를 다시 기다리지 않음", _net == [38707], _net)
+# [v2.12.16] 서버 '이번 주'가 화면 주와 다르면(토요일 등) 맞는 주를 다시 요청, 없으면 PC 자료
+comci._WEB["down_until"] = 0
+_today_mon = comci.target_monday()
+_next_mon = (datetime.date.fromisoformat(_today_mon) + datetime.timedelta(days=7)).isoformat()
+_wk_calls = []
+def _weeks(code, week=1):
+    _wk_calls.append(week)
+    return {"AUD886": ["", "웹"], "OOR450": _next_mon if week == 1 else _today_mon}
+comci.fetch_timetable = _weeks
+_j, _ok = comci.fetch_week_matched(95021)
+check("서버가 다음 주를 주면 다른 주 번호로 다시 요청해 이번 주를 받음",
+      _ok and _j["OOR450"] == _today_mon and _wk_calls[:2] == [1, 0], (_ok, _wk_calls))
+comci.fetch_timetable = lambda code, week=1: {"AUD886": ["", "웹"], "OOR450": _next_mon}
+_orig_local2 = comci._local
+comci._local = lambda: {"AUD886": ["", "PC"], "OOR450": _today_mon, "_source": "alrimi"}
+check("서버에 이번 주가 없으면 이번 주가 있는 PC 자료로", comci.fetch_best(95021)["AUD886"] == ["", "PC"])
+comci._local = _orig_local2
 comci._WEB["down_until"] = 0
 comci.fetch_timetable = _orig_ft
 check("교체로 빠진 칸도 변경 (월1 → 월3 이동: 월1·월3 둘 다)",
