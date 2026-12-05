@@ -3616,11 +3616,15 @@ def _single_instance():
 
 
 def _selftest_spawn():
-    """빌드 점검용 (CI) — 콘솔 없는 exe 에서 도우미(cmd)를 실제로 띄울 수 있는지.
-    성공하면 cmd 가 %TEMP%\\sstw_spawn_ok.txt 를 만든다."""
-    out = os.path.join(os.environ.get("TEMP") or ".", "sstw_spawn_ok.txt")
+    """빌드 점검용 (CI) — 콘솔 없는 exe 에서 도우미(.cmd)를 실제 업데이트와 같은 방식으로
+    띄울 수 있는지. 성공하면 도우미가 %TEMP%\\sstw_spawn_ok.txt 를 만든다."""
+    tmp = os.environ.get("TEMP") or "."
+    out = os.path.join(tmp, "sstw_spawn_ok.txt")
     try:
-        updater._spawn_hidden(["cmd", "/c", "echo ok>" + '"' + out + '"'])
+        script = os.path.join(tmp, "sstw_selftest.cmd")
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("@echo off\r\nchcp 65001 >nul\r\necho ok>" + '"' + out + '"' + "\r\n")
+        updater._spawn_hidden(["cmd", "/c", script])
     except Exception as ex:
         with open(out + ".err", "w", encoding="utf-8") as f:
             f.write(repr(ex))

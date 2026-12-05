@@ -90,7 +90,7 @@ jobs:
           python -m pip install --quiet pyinstaller
           choco upgrade innosetup -y --no-progress     # 없으면 설치, 옛 버전이면 최신(한국어 포함)으로
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\Languages\Korean.isl")) {
-            throw "Inno Setup 에 Korean.isl 이 없어요"
+            Write-Host "::error::Inno Setup 에 Korean.isl 이 없어요"; throw "Inno Setup 에 Korean.isl 이 없어요"
           }
       - name: SSTW.exe 빌드
         shell: pwsh
@@ -98,9 +98,9 @@ jobs:
         run: |
           python gen_ver.py build\file_version.txt
           python -m PyInstaller --noconfirm --distpath dist --workpath build\pyi SSTW.spec
-          if (-not (Test-Path dist\SSTW.exe)) { throw "SSTW.exe 가 만들어지지 않았어요" }
+          if (-not (Test-Path dist\SSTW.exe)) { Write-Host "::error::SSTW.exe 가 만들어지지 않았어요"; throw "SSTW.exe 가 만들어지지 않았어요" }
           $len = (Get-Item dist\SSTW.exe).Length
-          if ($len -lt 1000000) { throw "SSTW.exe 크기가 이상해요: $len" }
+          if ($len -lt 1000000) { Write-Host "::error::SSTW.exe 크기가 이상해요: $len"; throw "SSTW.exe 크기가 이상해요: $len" }
           Write-Host ("SSTW.exe {0:N1} MB" -f ($len / 1MB))
       - name: 실행 점검 (켜자마자 죽는 빌드는 릴리스하지 않음 — v2.12.2 교훈)
         shell: pwsh
@@ -114,9 +114,9 @@ jobs:
           if ($alive) { Stop-Process -Id $p.Id -Force }
           $text = if (Test-Path $log) { Get-Content $log -Raw -Encoding UTF8 } else { "" }
           Write-Host "--- crash.log ---"; Write-Host $text
-          if (-not $alive) { throw "SSTW.exe 가 15초 안에 종료됐어요 (코드 $($p.ExitCode))" }
-          if ($text -notmatch "=== start v$env:VER") { throw "앱 시작 기록이 없어요 — 실행 초기에 멈췄을 수 있어요" }
-          if ($text -match "\[(main|thread|tk)\]") { throw "실행 중 오류가 기록됐어요" }
+          if (-not $alive) { Write-Host "::error::SSTW.exe 가 15초 안에 종료됐어요 (코드 $($p.ExitCode))"; throw "SSTW.exe 가 15초 안에 종료됐어요 (코드 $($p.ExitCode))" }
+          if ($text -notmatch "=== start v$env:VER") { Write-Host "::error::앱 시작 기록이 없어요 — 실행 초기에 멈췄을 수 있어요"; throw "앱 시작 기록이 없어요 — 실행 초기에 멈췄을 수 있어요" }
+          if ($text -match "\[(main|thread|tk)\]") { Write-Host "::error::실행 중 오류가 기록됐어요"; throw "실행 중 오류가 기록됐어요" }
       - name: 도우미 실행 점검 (콘솔 없는 exe → cmd — v2.12.10 Errno 9 교훈)
         shell: pwsh
         working-directory: 개발자용
@@ -125,15 +125,15 @@ jobs:
           Remove-Item $ok, "$ok.err" -ErrorAction SilentlyContinue
           Start-Process -FilePath dist\SSTW.exe -ArgumentList "--selftest-spawn" -Wait
           Start-Sleep -Seconds 3
-          if (Test-Path "$ok.err") { Get-Content "$ok.err"; throw "도우미 실행 실패" }
-          if (-not (Test-Path $ok)) { throw "도우미(cmd)가 실행되지 않았어요" }
+          if (Test-Path "$ok.err") { $e = Get-Content "$ok.err" -Raw; Write-Host "::error::도우미 실행 실패: $e"; throw "도우미 실행 실패" }
+          if (-not (Test-Path $ok)) { Write-Host "::error::도우미(cmd)가 실행되지 않았어요"; throw "도우미(cmd)가 실행되지 않았어요" }
           Write-Host "도우미 실행 OK"
       - name: 설치 파일 빌드
         shell: pwsh
         working-directory: 개발자용
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q installer.iss
-          if ($LASTEXITCODE -ne 0) { throw "Inno Setup 실패" }
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::Inno Setup 실패"; throw "Inno Setup 실패" }
           # 설치 파일 이름 규칙: SSTW-setup-v{버전}.exe (ASCII, 'setup' 포함 — 개발자용/README.md 체크리스트)
           Move-Item ..\SSTW-setup.exe "..\SSTW-setup-v$env:VER.exe" -Force
       - name: 릴리스 노트 (README 변경 이력에서)
