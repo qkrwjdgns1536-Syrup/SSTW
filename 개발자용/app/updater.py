@@ -125,14 +125,15 @@ def _gh(args):
         return None
 
 
-def _urlopen_post(url, data, headers=None, timeout_ms=8000):
+def _urlopen_post(url, data, headers=None, timeout_ms=8000, agent=None):
     """WinINet HTTP POST — data: bytes → 응답 bytes.
-    (urllib 는 hashlib 이라 설치본에서 못 쓴다 — comci 도 이것만 사용)"""
+    (urllib 는 hashlib 이라 설치본에서 못 쓴다 — comci 도 이것만 사용)
+    agent: User-Agent (None 이면 'SSTW')."""
     import urllib.parse as _up
     u = _up.urlparse(url)
     hdrs = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
-    inet = _wininet.InternetOpenA(b"SSTW", _INTERNET_OPEN_TYPE_PRECONFIG,
-                                  None, None, 0)
+    inet = _wininet.InternetOpenA((agent or "SSTW").encode("ascii", "replace"),
+                                  _INTERNET_OPEN_TYPE_PRECONFIG, None, None, 0)
     if not inet:
         raise RuntimeError("InternetOpen failed")
     _set_timeouts(inet, timeout_ms)
@@ -175,15 +176,19 @@ def _urlopen_post(url, data, headers=None, timeout_ms=8000):
         _wininet.InternetCloseHandle(inet)
 
 
-def _urlopen(url, token=None, accept=None, out_path=None, timeout_ms=8000):
-    """WinINet HTTP GET — 성공 시 본문 bytes (out_path 지정 시 파일로 저장)."""
+def _urlopen(url, token=None, accept=None, out_path=None, timeout_ms=8000,
+             agent=None, extra_headers=None):
+    """WinINet HTTP GET — 성공 시 본문 bytes (out_path 지정 시 파일로 저장).
+    agent: User-Agent (None 이면 'SSTW'), extra_headers: {이름: 값}."""
     headers = ""
     if accept:
         headers += f"Accept: {accept}\r\n"
     if token:
         headers += f"Authorization: Bearer {token}\r\n"
-    inet = _wininet.InternetOpenA(b"SSTW", _INTERNET_OPEN_TYPE_PRECONFIG,
-                                  None, None, 0)
+    for k, v in (extra_headers or {}).items():
+        headers += f"{k}: {v}\r\n"
+    inet = _wininet.InternetOpenA((agent or "SSTW").encode("ascii", "replace"),
+                                  _INTERNET_OPEN_TYPE_PRECONFIG, None, None, 0)
     if not inet:
         raise RuntimeError("InternetOpen failed")
     _set_timeouts(inet, timeout_ms)
@@ -400,9 +405,13 @@ def apply_update(new_exe):
             os.fsync(f.fileno())
         os.rename(cur, bak)
         os.replace(staged, cur)
-        subprocess.Popen([cur], creationflags=CREATE_NO_WINDOW)
+        # [v2.12.8] '--after-update' — 새 프로세스가 아직 살아 있는 옛 창을 '이미 실행 중'으로
+        # 보고 스스로 꺼지던 경쟁 상태 방지 (옛 프로세스가 끝날 때까지 기다렸다 시작한다)
+        subprocess.Popen([cur, "--after-update"], creationflags=CREATE_NO_WINDOW)
         return True
-    except Exception:
+    except Exception as ex:
+        global LAST_ERROR
+        LAST_ERROR = f"새 버전으로 바꾸지 못했어요 ({ex})"
         # 실패 시 되돌리기
         try:
             bak = cur + ".old"

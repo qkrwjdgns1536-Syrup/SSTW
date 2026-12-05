@@ -151,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.7"
+APP_VERSION = "2.12.8"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -578,6 +578,54 @@ def parse_pasted(text):
     return blocks
 
 
+def build_day_blocks(start, count, cls, brk, lunch_after, lunch_len):
+    """하루 자동 생성 — [{name,start,end}] (분 단위 입력).
+    점심은 lunch_after 교시가 끝나는 즉시 시작, 끝나는 즉시 다음 교시 시작 (사용자 규칙)."""
+    blocks = []
+    t = start
+    for i in range(1, count + 1):
+        blocks.append({"name": f"{i}교시", "start": min_to_hm(t), "end": min_to_hm(t + cls)})
+        t += cls
+        if lunch_len > 0 and i == lunch_after and i < count:
+            blocks.append({"name": "점심시간", "start": min_to_hm(t), "end": min_to_hm(t + lunch_len)})
+            t += lunch_len
+            continue
+        if i < count:
+            t += brk
+    return blocks
+
+
+_PERIOD_RX = re.compile(r"^\s*(\d+\s*교시|점심)")
+
+
+def merge_generated(old, new):
+    """새로 만든 교시 시간표 + 기존의 '교시가 아닌 일정'(출근·조회·퇴근 등) 중 겹치지 않는 것.
+    반환: (합친 목록, 남긴 일정 목록)"""
+    try:
+        ns, ne = hm_to_min(new[0]["start"]), hm_to_min(new[-1]["end"])
+    except Exception:
+        return list(new), []
+    kept = []
+    for b in old or []:
+        name = str(b.get("name") or "")
+        if _PERIOD_RX.match(name):
+            continue
+        try:
+            bs, be = hm_to_min(b["start"]), hm_to_min(b["end"])
+        except Exception:
+            continue
+        if be <= ns or bs >= ne:          # 새 교시 구간과 겹치지 않을 때만
+            kept.append({"name": name, "start": min_to_hm(bs), "end": min_to_hm(be)})
+    merged = sorted(kept + list(new), key=lambda b: hm_to_min(b["start"]))
+    return merged, kept
+
+
+def _code_label(code):
+    """학교코드 칸 표시 — 컴시간알리미(이 PC) 자료는 '알리미'로."""
+    code = str(code or "")
+    return "알리미" if code == "alrimi" else code
+
+
 # ---------------------------------------------------------------------------
 # 자동 업데이트
 # ---------------------------------------------------------------------------
@@ -600,22 +648,32 @@ def run_update_check(root, cfg, status_cb=None, prompt=True):
                 cfg.pop("update_available", None)
                 say(f"최신 버전이에요 (v{APP_VERSION})")
                 return
-            if cfg.get("updated_to") == rel["version"]:
+            # [v2.12.8 버그 수정] 예전엔 설치가 성공하기 '전'에 updated_to 를 저장했고,
+            # 그 값만 보고 "업데이트 완료 — 재시작하면 적용"이라고 답했다. 교체가 실패하거나
+            # 설치 프로그램으로 옛 버전을 다시 깔면 영원히 업데이트를 안 했다 (학교 노트북 실측:
+            # 실행 파일 v2.11.4, 설정은 updated_to=2.12.3). 이제 '이번 실행에서 실제로 교체한
+            # 버전'만 완료로 보고, 재시작 후에도 버전이 그대로면 기록을 지우고 다시 받는다.
+            if _update_cache.get("applied") == rel["version"]:
                 say(f"v{rel['version']} 업데이트 완료 — 재시작하면 적용돼요")
                 return
+            if cfg.get("updated_to"):
+                cfg.pop("updated_to", None)      # 지난 시도가 적용되지 않았음 — 다시 시도
+                save_config(cfg)
             ver = rel["version"]
             cfg["update_available"] = ver   # 메뉴/설정에 업데이트 버튼 표시용
             save_config(cfg)
 
             def apply_now(path):
-                cfg["updated_to"] = ver
-                cfg.pop("update_available", None)
-                save_config(cfg)
                 say(f"v{ver} 적용 — 재시작해요")
                 if updater.apply_update(path):
+                    _update_cache["applied"] = ver
+                    cfg["updated_to"] = ver          # 기록용 (판단에는 쓰지 않음)
+                    cfg.pop("update_available", None)
+                    save_config(cfg)
                     root.after(800, os._exit, 0)
                 else:
-                    say("업데이트 적용에 실패했어요")
+                    say("업데이트 적용에 실패했어요 — " + (getattr(updater, "LAST_ERROR", "")
+                                                     or "SSTW 폴더에 쓰기 권한이 있는지 확인해 주세요"))
 
             def offer(path):
                 _update_cache.update({"ver": ver, "path": path})
@@ -1034,7 +1092,8 @@ class Widget:
                 # 컴시간 교사 시간표 — 교시별 담당 교사로 자동 구성(교체 수업 포함)
                 try:
                     import comci
-                    cd = comci.fetch_timetable(n.get("comci_school"))
+                    # [v2.12.8] 이 PC의 컴시간알리미 파일 우선 → 없으면 컴시간 웹 (학교망 차단 해소)
+                    cd = comci.fetch_best(n.get("comci_school"))
                     _m, tweek, _mi = comci.teacher_week(cd, n["teacher"])
                     tchg = comci.changed_week(cd, n["teacher"])   # 변경 교시 (데이터 내장)
                     if tweek:
@@ -2259,13 +2318,15 @@ class SettingsWindow(tk.Toplevel):
         grid = tk.Frame(f)
         grid.pack(padx=14, anchor="w")
         self.gen_vars = {}
+        # [v2.12.8] '점심 시작 시각' 칸 삭제 — 점심은 '점심 앞 교시'가 끝나는 즉시 시작하고
+        #   점심이 끝나는 즉시 다음 교시가 시작한다 (사용자 규칙: 4교시 12:30 종료 → 점심
+        #   12:30~13:35 → 5교시 13:35). 시각 칸이 따로 있으면 두 값이 어긋날 수 있었다.
         fields = [
             ("start", "1교시 시작", "09:00"),
             ("count", "교시 수", "7"),
             ("cls", "수업 시간(분)", "45"),
             ("brk", "쉬는 시간(분)", "10"),
-            ("lunch_after", "점심 시작 교시(0=없음)", "4"),
-            ("lunch_start", "점심 시작 시각", "12:30"),
+            ("lunch_after", "점심 앞 교시(0=점심 없음)", "4"),
             ("lunch_len", "점심 길이(분)", "65"),
         ]
         for i, (key, label, default) in enumerate(fields):
@@ -2275,48 +2336,103 @@ class SettingsWindow(tk.Toplevel):
             tk.Entry(grid, textvariable=var, width=10,
                      font=("Segoe UI", 10)).grid(row=i, column=1, pady=3)
             self.gen_vars[key] = var
+        tk.Label(f, text="※ 점심은 '점심 앞 교시'가 끝나자마자 시작하고, 끝나자마자 다음 교시가 시작돼요.\n"
+                         "※ 출근·조회·퇴근처럼 교시가 아닌 일정은 겹치지 않으면 그대로 남겨 둬요.",
+                 font=("Segoe UI", 9), fg="#5a5f6e", justify="left").pack(anchor="w", padx=14, pady=(8, 0))
 
-        tk.Button(f, text="시간표 만들기", command=self.generate,
+        brow = tk.Frame(f)
+        brow.pack(anchor="w", padx=14, pady=16)
+        tk.Button(brow, text="시간표 만들기", command=self.generate,
                   bg=self.widget.scheme["accent"], fg=self.widget.scheme["on_accent"], bd=0,
                   font=("Segoe UI", 10, "bold"),
-                  padx=14, pady=6).pack(anchor="w", padx=14, pady=16)
+                  padx=14, pady=6).pack(side="left")
+        self._gen_undo_btn = tk.Button(brow, text="↩ 되돌리기", command=self.undo_generate,
+                                       font=("Segoe UI", 10), padx=10, pady=4, state="disabled")
+        self._gen_undo_btn.pack(side="left", padx=10)
+        self._gen_undo = None
 
     def generate(self):
+        labels = {"start": "1교시 시작", "count": "교시 수", "cls": "수업 시간",
+                  "brk": "쉬는 시간", "lunch_after": "점심 앞 교시", "lunch_len": "점심 길이"}
+        v = {k: var.get().strip() for k, var in self.gen_vars.items()}
         try:
-            v = {k: var.get().strip() for k, var in self.gen_vars.items()}
+            cur = "start"
             start = hm_to_min(v["start"])
-            count = int(v["count"])
-            cls, brk = int(v["cls"]), int(v["brk"])
-            lunch_after = int(v["lunch_after"])
-            lunch_len = int(v["lunch_len"])
-            lunch_start = hm_to_min(v["lunch_start"]) if lunch_len > 0 else 0
-            if not (1 <= count <= 20) or cls <= 0 or brk < 0:
-                raise ValueError("값을 다시 확인해 주세요")
-        except Exception as ex:
-            messagebox.showerror("오류", f"입력값을 확인해 주세요\n{ex}", parent=self)
+            nums = {}
+            for cur in ("count", "cls", "brk", "lunch_after", "lunch_len"):
+                nums[cur] = int(v[cur])
+        except Exception:
+            # [v2.12.8] 'invalid literal for int()…' 같은 내부 오류 문구 대신 어느 칸인지 알려 준다
+            hint = "예: 09:00" if cur == "start" else "숫자만 입력해 주세요"
+            messagebox.showerror("입력 확인", f"'{labels[cur]}' 칸을 확인해 주세요 ({hint})", parent=self)
+            return
+        count, cls, brk = nums["count"], nums["cls"], nums["brk"]
+        lunch_after, lunch_len = nums["lunch_after"], nums["lunch_len"]
+        bad = None
+        if not (1 <= count <= 20):
+            bad = "교시 수는 1~20 사이로 입력해 주세요"
+        elif cls <= 0:
+            bad = "수업 시간은 1분 이상이어야 해요"
+        elif brk < 0 or lunch_len < 0:
+            bad = "쉬는 시간·점심 길이는 0분 이상이어야 해요"
+        elif not (0 <= lunch_after <= count):
+            bad = f"점심 앞 교시는 0~{count} 사이로 입력해 주세요"
+        if bad:
+            messagebox.showerror("입력 확인", bad, parent=self)
             return
 
-        blocks = []
-        t = start
-        for i in range(1, count + 1):
-            blocks.append({"name": f"{i}교시", "start": min_to_hm(t), "end": min_to_hm(t + cls)})
-            t += cls
-            if lunch_len > 0 and i == lunch_after:
-                # [v2.12.6] 점심은 입력한 시각 그대로 시작 (예전엔 쉬는 시간이 더해져 12:30 → 12:40).
-                # 앞 교시가 그보다 늦게 끝나면 끝나는 즉시 시작.
-                ls = max(t, lunch_start)
-                blocks.append({"name": "점심시간", "start": min_to_hm(ls), "end": min_to_hm(ls + lunch_len)})
-                t = ls + lunch_len
-                continue      # [v2.12.6] 점심이 끝나면 쉬는 시간 없이 바로 다음 교시 (사용자 요청)
-            if i < count:
-                t += brk
+        total = count * cls + (count - 1) * brk + (lunch_len if 0 < lunch_after < count else 0)
+        if start + total >= 24 * 60:
+            messagebox.showerror("입력 확인", "하루가 자정을 넘어가요 — 값을 확인해 주세요", parent=self)
+            return
+        blocks = build_day_blocks(start, count, cls, brk, lunch_after, lunch_len)
 
         if not self.groups:
             self.groups = [{"name": "기본 시간표", "days": [0, 1, 2, 3, 4], "blocks": []}]
             self.group_idx = 0
-        self.groups[self.group_idx]["blocks"] = blocks
+        g = self.groups[self.group_idx]
+        try:
+            old = self._collect_rows() if self.row_entries else list(g.get("blocks", []))
+        except Exception:
+            old = list(g.get("blocks", []))
+        merged, kept = merge_generated(old, blocks)
+        # [v2.12.8] 덮어쓰기 전에 확인 (예전엔 묻지 않고 바로 바꿔 출근·조회·퇴근까지 사라졌다)
+        if old:
+            msg = (f"'{g.get('name', '이 그룹')}'의 일정 {len(old)}개를 새 {count}교시 시간표로 바꿀까요?\n\n"
+                   + (f"교시가 아닌 일정 {len(kept)}개(" + ", ".join(b['name'] for b in kept[:4])
+                      + ("…" if len(kept) > 4 else "") + ")는 그대로 남겨요.\n" if kept else "")
+                   + "마음에 안 들면 [↩ 되돌리기]로 되돌릴 수 있어요.")
+            if not messagebox.askyesno("시간표 만들기", msg, parent=self):
+                return
+        self._gen_undo = (self.group_idx, [dict(b) for b in old])
+        g["blocks"] = merged
         self._rebuild_rows()
-        messagebox.showinfo("완료", f"{count}교시 시간표를 만들었어요. '저장'을 눌러 적용하세요.", parent=self)
+        try:
+            self._gen_undo_btn.config(state="normal")
+        except Exception:
+            pass
+        messagebox.showinfo("완료", f"'{g.get('name', '')}'에 {count}교시 시간표를 만들었어요.\n"
+                                    f"아래 [적용]을 눌러야 위젯에 반영돼요.", parent=self)
+
+    def undo_generate(self):
+        """[v2.12.8] 직전 '시간표 만들기' 되돌리기 (사용자 요청)."""
+        if not self._gen_undo:
+            return
+        idx, old = self._gen_undo
+        if not (0 <= idx < len(self.groups)):
+            self._gen_undo = None
+            return
+        if self.group_idx != idx:
+            self._load_group(idx)
+        self.groups[idx]["blocks"] = [dict(b) for b in old]
+        self._rebuild_rows()
+        self._gen_undo = None
+        try:
+            self._gen_undo_btn.config(state="disabled")
+        except Exception:
+            pass
+        messagebox.showinfo("되돌리기", f"'{self.groups[idx].get('name', '')}'을(를) 만들기 전으로 되돌렸어요.",
+                            parent=self)
 
     # -- 설정 탭 -----------------------------------------------------------
     def _build_opts_tab(self):
@@ -2400,7 +2516,7 @@ class SettingsWindow(tk.Toplevel):
         self._btn(srow, "검색", self._search_school).pack(side="left")
         # 학교코드 — 학교명 바로 옆 (사용자 디자인 요청), 검색하면 자동으로 새로 채워짐
         tk.Label(srow, text="학교코드", font=("Segoe UI", 10)).pack(side="left", padx=(14, 0))
-        self.school_code_var = tk.StringVar(value=str(n0.get("comci_school") or ""))
+        self.school_code_var = tk.StringVar(value=_code_label(n0.get("comci_school")))
         self.school_code_var.trace_add("write", self._update_mine_lock)
         self._school_code_entry = tk.Entry(srow, textvariable=self.school_code_var, width=8,
                                            font=("Segoe UI", 10))
@@ -2642,6 +2758,14 @@ class SettingsWindow(tk.Toplevel):
         종료되면 사라진다 — 이름·명단은 디스크에 저장하지 않음 (사용자 원칙).
         school: 학교명(str) 또는 검색 결과 항목(dict — NEIS 결과가 섞여도 컴시간 코드를 자동으로 다시 찾는다)."""
         import comci
+        # [v2.12.8] ① 이 PC의 컴시간알리미 시간표 파일 — 네트워크가 필요 없어 학교망에서도 된다.
+        #   (학교 노트북 실측: comci.net:4082 는 막혔지만 컴시간알리미는 매일 자료를 받아 둔다)
+        local = comci.local_available()
+        if local and local.get("AUD886"):
+            import alrimi
+            h = alrimi.school_entry(local)
+            self._comci_cache = ("alrimi", h, local)
+            return h, local
         if isinstance(school, dict):
             code = school.get("code")
             name = str(school.get("name") or "")
@@ -2849,9 +2973,10 @@ class SettingsWindow(tk.Toplevel):
         tk.Button(up_row, text="지금 업데이트 확인", command=self.check_update).pack(side="left")
         tk.Button(up_row, text="📁 백업 내보내기", command=self.export_backup).pack(side="left", padx=(10, 2))
         tk.Button(up_row, text="📁 백업 가져오기", command=self.import_backup).pack(side="left", padx=2)
-        self.update_status = tk.Label(up_row, text=f"현재 버전 v{APP_VERSION}",
-                                      font=("Segoe UI", 9), fg="#5a5f6e")
-        self.update_status.pack(side="left", padx=10)
+        # [v2.12.8] 상태 문구가 길면 오른쪽이 잘렸다 — 버튼 아래 줄에 줄바꿈해서 표시
+        self.update_status = tk.Label(f, text=f"현재 버전 v{APP_VERSION}", anchor="w", justify="left",
+                                      font=("Segoe UI", 9), fg="#5a5f6e", wraplength=560)
+        self.update_status.pack(anchor="w", padx=14, pady=(2, 2))
         tk.Label(f, text="※ 공개 GitHub 저장소에서 업데이트를 받아와요 — 토큰·계정 없이 그냥 돼요.\n"
                          "※ 새 버전이 나오면 알림이 뜨고, [업데이트]를 누르면 자동으로 설치돼요.",
                  justify="left", anchor="w", wraplength=560,
@@ -2941,6 +3066,8 @@ class SettingsWindow(tk.Toplevel):
             code = ""
         if code.isdigit():
             return {"code": int(code), "name": f"학교코드 {code}", "region": ""}
+        if code in ("alrimi", "알리미"):
+            return {"code": "alrimi", "name": "컴시간알리미 자료", "region": "이 PC"}
         try:
             idx = self.school_combo.current()
             if 0 <= idx < len(self._school_hits):
@@ -3042,7 +3169,7 @@ class SettingsWindow(tk.Toplevel):
             def _fill():
                 try:
                     self._reset_mine_if_school_changed(_h.get("code"))   # 학교가 바뀌면 내 수업 초기화
-                    self.school_code_var.set(str(_h.get("code") or ""))   # 자동으로 찾은 컴시간 코드 — 항상 새로 채움
+                    self.school_code_var.set(_code_label(_h.get("code")))   # 자동으로 찾은 컴시간 코드 — 항상 새로 채움
                 except Exception:
                     pass
                 names = sorted(comci.teacher_list(data))   # 드롭다운용 (화면에만 — 저장하지 않음)
@@ -3050,8 +3177,11 @@ class SettingsWindow(tk.Toplevel):
                     self._teacher_entry.configure(values=names[:300])
                 if subs and hasattr(self, "_subj_box"):
                     self._subj_box.configure(values=["전체"] + subs)
+                src = (" · 이 PC의 컴시간알리미 자료" + (f" ({data.get('_saved', '')[:10]} 저장)"
+                                                      if data.get("_saved") else "")
+                       if data.get("_source") == "alrimi" else "")
                 self.comci_status.config(
-                    text=f"✓ 준비 완료 — 이름 {len(names)}명 중에서 고르거나 입력해 주세요",
+                    text=f"✓ 준비 완료 — 이름 {len(names)}명 중에서 고르거나 입력해 주세요{src}",
                     fg="#2c6e49")
             _ui(_fill)
         threading.Thread(target=_work, daemon=True).start()
@@ -3162,9 +3292,10 @@ class SettingsWindow(tk.Toplevel):
             messagebox.showerror("백업 실패", f"가져오지 못했어요\n{ex}")
 
     def check_update(self):
-        self.update_status.config(text="업데이트 확인 중...")
+        self.update_status.config(text=f"현재 버전 v{APP_VERSION} · 업데이트 확인 중...")
         run_update_check(self.widget.root, self.widget.cfg,
-                         status_cb=lambda s: self.update_status.config(text=s))
+                         status_cb=lambda s: self.update_status.config(
+                             text=f"현재 버전 v{APP_VERSION} · {s}"))
 
     # -- 저장 --------------------------------------------------------------
     def save(self):
@@ -3211,6 +3342,13 @@ class SettingsWindow(tk.Toplevel):
             h = self._school_hits[self.school_combo.current()]
             n_new.update({"org": h["org"], "code": h["code"], "kind": h["kind"],
                           "name": h["name"]})
+            # [v2.12.8 버그 수정] 학교를 목록에서 고른 채 [적용]하면 방금 찾은 교사 이름·컴시간
+            # 정보가 지워져 '내 수업'이 컴시간 대신 NEIS 로만 나오던 문제 — 이름 칸이 비어 있지
+            # 않으면 그대로 이어 간다 (학교를 바꾸면 이름 칸이 비워지므로 함께 사라진다)
+            if getattr(self, "_teacher_var", None) is not None and self._teacher_var.get().strip():
+                for k in ("teacher", "teacher_raw", "comci_school"):
+                    if k in n_old:
+                        n_new[k] = n_old[k]
         else:
             # 검색 없이 저장한 경우 — 기존 학교 코드·컴시간 정보 유지
             for k in ("org", "code", "kind", "teacher", "comci_school"):
@@ -3312,6 +3450,10 @@ def _single_instance():
         k32.CreateMutexW.restype = wintypes.HANDLE
         k32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
         _single_instance.handle = k32.CreateMutexW(None, False, _MUTEX_NAME)
+        if ctypes.get_last_error() == 183 and "--after-update" in sys.argv:
+            # [v2.12.8] 업데이트 직후 — 옛 버전이 곧 끝나므로 앞으로 띄우지 말고 기다렸다 시작
+            _wait_mutex_release(k32, 15000)
+            return
         if ctypes.get_last_error() == 183:      # ERROR_ALREADY_EXISTS
             u32 = ctypes.windll.user32
             hwnd = u32.FindWindowW("TkTopLevel", APP_NAME)   # 탐색기의 'SSTW' 폴더 창 오인 방지
