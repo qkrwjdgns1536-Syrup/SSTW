@@ -151,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.8"
+APP_VERSION = "2.12.9"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -1214,6 +1214,27 @@ class Widget:
         else:
             self.collapse()
 
+    def bring_to_front(self):
+        """[v2.12.9] 바로가기를 다시 눌렀을 때 — 위젯을 화면 안 제자리에 다시 보이게 한다
+        (동그라미로 접혀 있으면 펼침). 메모 창도 함께 앞으로."""
+        if self._circle is not None:
+            self.restore()
+        try:
+            self.root.deiconify()
+            self._restore_pos()             # 화면 밖으로 나가 있었으면 안으로
+            self.root.lift()
+            self.apply_pin()
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+        try:
+            for n in list(getattr(self.notes, "windows", []) or []):
+                if n.winfo_exists() and n not in getattr(self.notes, "collapsed", []):
+                    n.deiconify()
+                    n.lift()
+        except Exception:
+            pass
+
     def collapse(self):
         self.root.withdraw()
         self._circle = CollapseCircle(self.root, "timer", self.restore,
@@ -1459,6 +1480,13 @@ class Widget:
             except Exception:
                 pass
             self._line_cache = self._last_state = self._last_big = None   # 다음 틱에 전부 다시 그림
+        # [v2.12.9] 바로가기를 다시 눌렀을 때 — 창을 스스로 제자리에 다시 띄운다
+        try:
+            ev = getattr(self, "_show_event", None)
+            if ev and ev[0].WaitForSingleObject(ev[1], 0) == 0:     # WAIT_OBJECT_0
+                self.bring_to_front()
+        except Exception:
+            pass
         # 무음 변경 감지 — 1시간 1회 조용히 재조회 (전력 영향 없음)
         try:
             if (self.cfg.get("neis") or {}).get("teacher") and \
@@ -3399,6 +3427,34 @@ def _wait_mutex_release(k32, ms):
 
 
 _MUTEX_NAME = "ScheduleTimerWidget_Singleton_Mutex_v1"
+_SHOW_EVENT = "SSTW_Show_Request_v1"     # 두 번째 실행 → 켜진 SSTW 에 '앞으로 나와' 신호
+
+
+def _signal_show(k32):
+    """켜져 있는 SSTW 에 '창을 보여 달라'는 신호 (이벤트) — 실패해도 조용히."""
+    try:
+        k32.OpenEventW.restype = wintypes.HANDLE
+        k32.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+        ev = k32.OpenEventW(0x0002, False, _SHOW_EVENT)      # EVENT_MODIFY_STATE
+        if ev:
+            k32.SetEvent(wintypes.HANDLE(ev))
+            k32.CloseHandle(wintypes.HANDLE(ev))
+    except Exception:
+        pass
+
+
+def _make_show_event():
+    """'앞으로 나와' 신호를 받을 이벤트 (자동 리셋). 실패 시 None."""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.CreateEventW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR)
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        h = k32.CreateEventW(None, False, False, _SHOW_EVENT)
+        return (k32, h) if h else None
+    except Exception:
+        return None
 
 
 def _post_ui(widget, fn):
@@ -3461,8 +3517,17 @@ def _single_instance():
             # 학교에서 강제종료된 뒤 앱이 다시 안 켜지던 문제의 원인 (사용자 제보)
             hung = bool(hwnd) and bool(u32.IsHungAppWindow(hwnd))
             if hwnd and not hung:
-                u32.ShowWindow(hwnd, 9)        # SW_RESTORE (최소화였으면 복원)
-                u32.SetForegroundWindow(hwnd)
+                # [v2.12.9 버그 수정] 예전엔 여기서 ShowWindow(SW_RESTORE)를 바깥에서 보냈는데,
+                # 테두리 없는(overrideredirect) 위젯·메모 창에 보내면 창이 화면에서 사라졌다
+                # (학교 노트북 실측: 바로가기를 여러 번 누를 때마다 타이머·메모가 하나씩 안 보임).
+                # 이제 켜진 SSTW 에 '앞으로 나와' 신호만 보내고, 그쪽이 스스로 제자리에 띄운다.
+                _signal_show(k32)
+                try:
+                    if u32.IsIconic(hwnd):
+                        u32.ShowWindow(hwnd, 9)    # 정말 최소화된 경우에만 복원
+                    u32.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
                 sys.exit(0)
             if not hwnd:
                 # [v2.12] 창은 없는데 뮤텍스만 남은 경우 = 이전 프로세스가 종료되는 중이거나
@@ -3481,7 +3546,8 @@ def _single_instance():
     try:
         hwnd = ctypes.windll.user32.FindWindowW("TkTopLevel", APP_NAME)
         if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, 9)
+            if ctypes.windll.user32.IsIconic(hwnd):
+                ctypes.windll.user32.ShowWindow(hwnd, 9)
             ctypes.windll.user32.SetForegroundWindow(hwnd)
             sys.exit(0)
     except SystemExit:
@@ -3503,6 +3569,7 @@ def main():
     except Exception:
         pass
     w = Widget(root, cfg)
+    w._show_event = _make_show_event()
     # [v2.12.6] 앱의 모든 입력칸(교사 이름 콤보박스 등)에 한글 인라인 조합 적용 —
     # 예전엔 메모·시간표 이름 등 일부 칸에만 있어, 나머지 칸은 Windows 기본 조합 상자가
     # 다른 글꼴로 떠 '한글이 커지는' 것처럼 보였다.

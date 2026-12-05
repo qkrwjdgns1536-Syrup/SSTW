@@ -403,7 +403,20 @@ def apply_update(new_exe):
         _cp(new_exe, staged)
         with open(staged, "rb") as f:
             os.fsync(f.fileno())
-        os.rename(cur, bak)
+        # [v2.12.9] 학교 PC 보안 프로그램(V3 등)이 실행 중인 exe 를 잡고 있으면 이름 바꾸기가
+        # 거부된다 (학교 노트북 실측: SSTW.exe.new 까지 받고 '업데이트 적용에 실패').
+        # 잠깐 다시 시도해 보고, 그래도 안 되면 앱이 꺼진 뒤 바꿔 끼우는 도우미에 맡긴다.
+        import time as _t
+        renamed = False
+        for _i in range(6):
+            try:
+                os.rename(cur, bak)
+                renamed = True
+                break
+            except OSError:
+                _t.sleep(0.5)
+        if not renamed:
+            return _swap_after_exit(cur, staged)
         os.replace(staged, cur)
         # [v2.12.8] '--after-update' — 새 프로세스가 아직 살아 있는 옛 창을 '이미 실행 중'으로
         # 보고 스스로 꺼지던 경쟁 상태 방지 (옛 프로세스가 끝날 때까지 기다렸다 시작한다)
@@ -419,6 +432,44 @@ def apply_update(new_exe):
                 os.rename(bak, cur)
         except Exception:
             pass
+        return False
+
+
+def _swap_after_exit(cur, staged):
+    """앱이 끝난 뒤 staged → cur 로 바꿔 끼우고 다시 실행하는 도우미(.cmd)를 띄운다.
+    (실행 중인 exe 를 못 건드리는 PC 대비) 성공적으로 띄웠으면 True."""
+    try:
+        d = os.path.join(os.environ.get("TEMP") or os.path.dirname(cur), "sstw_update")
+        os.makedirs(d, exist_ok=True)
+        script = os.path.join(d, "sstw_swap.cmd")
+        bak = cur + ".old"
+        lines = [
+            "@echo off",
+            "chcp 65001 >nul",
+            "set n=0",
+            ":wait",
+            "ping -n 2 127.0.0.1 >nul",
+            f'move /y "{cur}" "{bak}" >nul 2>&1',
+            "if not errorlevel 1 goto swap",
+            "set /a n+=1",
+            "if %n% lss 90 goto wait",
+            f'start "" "{cur}"',            # 끝내 못 바꾸면 옛 버전이라도 다시 켠다
+            "goto end",
+            ":swap",
+            f'move /y "{staged}" "{cur}" >nul 2>&1',
+            f'if errorlevel 1 move /y "{bak}" "{cur}" >nul 2>&1',
+            f'start "" "{cur}"',
+            ":end",
+            '(goto) 2>nul & del "%~f0"',
+        ]
+        with open(script, "w", encoding="utf-8") as f:
+            f.write("\r\n".join(lines) + "\r\n")
+        subprocess.Popen(["cmd", "/c", script], creationflags=CREATE_NO_WINDOW,
+                         close_fds=True)
+        return True
+    except Exception as ex:
+        global LAST_ERROR
+        LAST_ERROR = f"새 버전으로 바꾸지 못했어요 ({ex})"
         return False
 
 

@@ -231,6 +231,32 @@ check("교체 성공 + 새 버전은 --after-update 로 실행", ok and calls an
 check("교체된 파일이 새 버전", open(cur, "rb").read() == open(src, "rb").read())
 
 
+# [v2.12.9] 실행 중 exe 이름 바꾸기가 막힌 PC (보안 프로그램) → 꺼진 뒤 바꿔 끼우는 도우미
+with open(cur, "wb") as f:
+    f.write(b"MZ" + b"old" * 400_000)
+calls.clear()
+_orig_rename, _orig_sleep = updater.os.rename, __import__("time").sleep
+def _deny(a, b):
+    if a == cur:
+        raise PermissionError("locked by AV")
+    return _orig_rename(a, b)
+updater.os.rename = _deny
+__import__("time").sleep = lambda s: None
+updater.subprocess.Popen = lambda args, **k: calls.append(args)
+os.environ["TEMP"] = tmp
+sys.executable, sys.frozen = cur, True
+ok2 = updater.apply_update(src)
+sys.executable = _old_exe
+if _old_frozen is None:
+    del sys.frozen
+updater.os.rename, __import__("time").sleep = _orig_rename, _orig_sleep
+updater.subprocess.Popen = _orig_popen
+_script = os.path.join(tmp, "sstw_update", "sstw_swap.cmd")
+_txt = open(_script, encoding="utf-8").read() if os.path.exists(_script) else ""
+check("이름 바꾸기가 막혀도 도우미로 교체 예약 (True)", ok2 and calls and calls[0][:2] == ["cmd", "/c"], calls)
+check("도우미: 옛 exe 를 비키고 새 exe 를 넣은 뒤 다시 실행", f'move /y "{cur}.new" "{cur}"' in _txt
+      and f'start "" "{cur}"' in _txt and "chcp 65001" in _txt, _txt[:300])
+
 # ---------------------------------------------------------------- ③ 하루 자동 생성
 blocks = st.build_day_blocks(9 * 60, 7, 45, 10, 4, 65)
 names = [b["name"] for b in blocks]
@@ -310,6 +336,27 @@ sw.save()
 ne = w.cfg.get("neis") or {}
 check("학교를 고른 채 [적용]해도 교사 이름·컴시간 정보 유지",
       ne.get("teacher") == "김수학" and ne.get("comci_school") == "alrimi", ne)
+
+# ---------------------------------------------------------------- ⑤ v2.12.9 다시 실행 → 창이 사라지던 버그
+w.root.withdraw()
+w.root.update()
+w.bring_to_front()
+w.root.update()
+check("바로가기 다시 누름 → 숨은 위젯이 다시 보임", w.root.winfo_viewable() == 1)
+class _FakeCircle:                      # 동그라미 창은 Windows 전용 투명 기능을 써서 흉내
+    def __init__(self, *a, **k): pass
+    def destroy(self): pass
+    def set_pinned(self, p): pass
+st.CollapseCircle = _FakeCircle
+w.collapse()
+w.root.update()
+w.bring_to_front()
+w.root.update()
+check("동그라미로 접혀 있어도 펼쳐서 보임", w._circle is None and w.root.winfo_viewable() == 1)
+_src = open(st.__file__, encoding="utf-8").read()
+_si = _src[_src.index("def _single_instance"):_src.index("def main()")]
+check("중복 실행 시 바깥에서 무조건 SW_RESTORE 를 보내지 않음 (최소화일 때만)",
+      "IsIconic" in _si and "_signal_show(k32)" in _si)
 
 # 업데이트 상태 글 — 줄바꿈 (잘림 방지)
 check("업데이트 상태 글 줄바꿈", int(sw.update_status.cget("wraplength")) > 0)
