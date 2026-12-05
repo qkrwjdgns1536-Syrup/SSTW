@@ -276,6 +276,10 @@ check("이름 바꾸기가 막혀도 도우미로 교체 예약 (True)", ok2 and
 check("도우미: 옛 exe 를 비키고 새 exe 를 넣은 뒤 다시 실행", f'move /y "{cur}.new" "{cur}"' in _txt
       and f'start "" "{cur}"' in _txt and "chcp 65001" in _txt, _txt[:300])
 
+_src_up = open(updater.__file__, encoding="utf-8").read()
+check("fsync 는 쓰기로 연 파일에만 (읽기 전용 fsync = Windows Errno 9)",
+      'open(staged, "rb") as f:\n            os.fsync' not in _src_up and "def stage_copy" in _src_up)
+
 # ---------------------------------------------------------------- ③ 하루 자동 생성
 blocks = st.build_day_blocks(9 * 60, 7, 45, 10, 4, 65)
 names = [b["name"] for b in blocks]

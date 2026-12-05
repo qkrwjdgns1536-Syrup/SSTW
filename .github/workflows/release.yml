@@ -158,6 +158,16 @@ jobs:
           if (Test-Path "$ok.err") { $e = Get-Content "$ok.err" -Raw; Write-Host "::error::도우미 실행 실패: $e"; throw "도우미 실행 실패" }
           if (-not (Test-Path $ok)) { Write-Host "::error::도우미(cmd)가 실행되지 않았어요"; throw "도우미(cmd)가 실행되지 않았어요" }
           Write-Host "도우미 실행 OK"
+      - name: 업데이트 교체 준비 점검 (복사+fsync — v2.12.13 Errno 9 교훈)
+        shell: pwsh
+        working-directory: 개발자용
+        run: |
+          $ok = Join-Path $env:TEMP "sstw_stage_ok.txt"
+          Remove-Item $ok, "$ok.err" -ErrorAction SilentlyContinue
+          Start-Process -FilePath dist\SSTW.exe -ArgumentList "--selftest-stage" -Wait
+          if (Test-Path "$ok.err") { $e = Get-Content "$ok.err" -Raw; Write-Host "::error::교체 준비 실패: $e"; throw "stage failed" }
+          if (-not (Test-Path $ok)) { Write-Host "::error::교체 준비 점검 결과가 없어요"; throw "no result" }
+          Write-Host "교체 준비 OK"
       - name: 설치 파일 빌드
         shell: pwsh
         working-directory: 개발자용

@@ -151,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.13"
+APP_VERSION = "2.12.14"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -3689,9 +3689,28 @@ def _selftest_spawn():
             f.write(repr(ex))
 
 
+def _selftest_stage():
+    """빌드 점검용 (CI) — 업데이트 교체 준비(복사+fsync)가 실제 Windows 에서 되는지.
+    성공하면 %TEMP%\\sstw_stage_ok.txt, 실패하면 .err"""
+    tmp = os.environ.get("TEMP") or "."
+    out = os.path.join(tmp, "sstw_stage_ok.txt")
+    try:
+        dst = os.path.join(tmp, "sstw_stage_test.bin")
+        updater.stage_copy(sys.executable, dst)
+        ok = updater._valid_exe(dst) or not getattr(sys, "frozen", False)
+        with open(out if ok else out + ".err", "w", encoding="utf-8") as f:
+            f.write("ok" if ok else "invalid copy")
+    except Exception as ex:
+        with open(out + ".err", "w", encoding="utf-8") as f:
+            f.write(repr(ex))
+
+
 def main():
     if "--selftest-spawn" in sys.argv:
         _selftest_spawn()
+        return
+    if "--selftest-stage" in sys.argv:
+        _selftest_stage()
         return
     _install_crash_log()
     _single_instance()

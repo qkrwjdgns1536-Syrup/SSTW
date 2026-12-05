@@ -401,9 +401,7 @@ def apply_update(new_exe):
         staged = cur + ".new"
         if os.path.exists(staged):
             os.remove(staged)
-        _cp(new_exe, staged)
-        with open(staged, "rb") as f:
-            os.fsync(f.fileno())
+        stage_copy(new_exe, staged)
         # [v2.12.9] 학교 PC 보안 프로그램(V3 등)이 실행 중인 exe 를 잡고 있으면 이름 바꾸기가
         # 거부된다 (학교 노트북 실측: SSTW.exe.new 까지 받고 '업데이트 적용에 실패').
         # 잠깐 다시 시도해 보고, 그래도 안 되면 앱이 꺼진 뒤 바꿔 끼우는 도우미에 맡긴다.
@@ -493,6 +491,19 @@ def _swap_after_exit(cur, staged):
         global LAST_ERROR
         LAST_ERROR = f"새 버전으로 바꾸지 못했어요 ({ex})"
         return False
+
+
+def stage_copy(src, dst):
+    """src → dst 복사 후 디스크에 확실히 기록 (fsync 는 '쓰기'로 연 파일에만).
+    [v2.12.14 버그 수정] 예전엔 읽기 전용으로 다시 열어 fsync 해서 Windows 에서
+    '[Errno 9] Bad file descriptor' 로 매번 실패 — v2.11.4 부터 학교 노트북 자동 업데이트가
+    '적용에 실패'하던 진짜 원인 (리눅스에선 허용돼 테스트로 안 잡혔다)."""
+    with open(src, "rb") as f:
+        data = f.read()
+    with open(dst, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def cleanup_old():
