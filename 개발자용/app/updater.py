@@ -434,6 +434,17 @@ def apply_update(new_exe):
         return False
 
 
+def clean_env():
+    """[v2.12.18] 새 SSTW 를 띄울 때 쓸 환경 — PyInstaller 가 남긴 변수(_PYI_*, _MEIPASS2)를 지운다.
+    이 변수가 넘어가면 새 버전이 '옛 버전의 임시 폴더(_MEI…)'를 빌려 쓰다가, 옛 버전이 끝나며
+    그 폴더를 지워 버려 Tcl/Tk 파일이 사라진 채로 돌았다 → 한글 입력 불가·강제 종료·
+    'Failed to remove temporary directory' 경고 (학교 노트북 실측 2026-12-07)."""
+    env = {k: v for k, v in os.environ.items()
+           if not (k.upper().startswith("_PYI") or k.upper().startswith("_MEIPASS"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def _spawn_hidden(args):
     """창 없이 다른 프로그램 실행.
     [v2.12.11 버그 수정] 콘솔이 없는 앱(SSTW)에서 subprocess 를 표준 입출력 지정 없이 부르면
@@ -442,7 +453,8 @@ def _spawn_hidden(args):
     try:
         subprocess.Popen(args, creationflags=CREATE_NO_WINDOW, close_fds=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL)
+                         stderr=subprocess.DEVNULL, env=clean_env(),
+                         cwd=os.environ.get("TEMP") or None)
         return
     except OSError:
         pass
@@ -451,7 +463,14 @@ def _spawn_hidden(args):
     sh.ShellExecuteW.restype = ctypes.c_void_p
     sh.ShellExecuteW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR,
                                  wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_int]
-    r = sh.ShellExecuteW(None, "open", exe, params, None, 0)      # SW_HIDE
+    saved = dict(os.environ)
+    try:
+        os.environ.clear()
+        os.environ.update(clean_env())           # 자식에게 깨끗한 환경을 물려준다
+        r = sh.ShellExecuteW(None, "open", exe, params, None, 0)      # SW_HIDE
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
     if not r or int(r) <= 32:
         raise OSError(f"실행 실패 ({exe})")
 

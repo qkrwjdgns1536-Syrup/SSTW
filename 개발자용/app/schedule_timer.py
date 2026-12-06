@@ -151,7 +151,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.17"
+APP_VERSION = "2.12.18"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -3734,7 +3734,72 @@ def _selftest_stage():
             f.write(repr(ex))
 
 
+_MEI_MARK = "sstw_mei.marker"
+
+
+def _respawn_clean_if_needed():
+    """[v2.12.18] 업데이트 직후(--after-update) 옛 버전이 넘긴 환경으로 켜졌으면
+    깨끗한 환경으로 한 번 다시 시작한다 — 옛 버전의 임시 폴더를 빌려 쓰다 그 폴더가
+    지워져 한글 입력이 안 되던 문제 (v2.12.17 이하가 업데이트해 줄 때 대비)."""
+    if not getattr(sys, "frozen", False) or "--after-update" not in sys.argv:
+        return False
+    if os.environ.get("SSTW_RESPAWNED"):
+        return False
+    try:
+        env = updater.clean_env()
+        env["SSTW_RESPAWNED"] = "1"
+        import subprocess
+        subprocess.Popen([sys.executable] + sys.argv[1:], env=env, close_fds=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, cwd=os.environ.get("TEMP") or None,
+                         creationflags=0x08000000)
+        return True
+    except Exception:
+        return False
+
+
+def _cleanup_stale_mei():
+    """[v2.12.18] 지난 실행들이 못 지운 SSTW 임시 폴더(_MEI…) 정리 — 표시 파일(sstw_mei.marker)이
+    있는 폴더만 (다른 PyInstaller 앱 폴더는 건드리지 않음). 사용 중이면 조용히 건너뛴다."""
+    me = getattr(sys, "_MEIPASS", None)
+    if not me:
+        return
+    try:
+        with open(os.path.join(me, _MEI_MARK), "w") as f:
+            f.write("SSTW")
+    except OSError:
+        pass
+    base = os.path.dirname(me)
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    for n in names:
+        d = os.path.join(base, n)
+        if not n.startswith("_MEI") or os.path.normcase(d) == os.path.normcase(me):
+            continue
+        if not os.path.exists(os.path.join(d, _MEI_MARK)):
+            continue                     # 표시가 없는 폴더는 다른 앱 것일 수 있어 건드리지 않음
+        for root_dir, dirs, files in os.walk(d, topdown=False):
+            for fn in files:
+                try:
+                    os.remove(os.path.join(root_dir, fn))
+                except OSError:
+                    pass
+            for dn in dirs:
+                try:
+                    os.rmdir(os.path.join(root_dir, dn))
+                except OSError:
+                    pass
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+
+
 def main():
+    if _respawn_clean_if_needed():
+        return
     if "--selftest-spawn" in sys.argv:
         _selftest_spawn()
         return
@@ -3743,6 +3808,10 @@ def main():
         return
     _install_crash_log()
     _single_instance()
+    try:
+        _cleanup_stale_mei()
+    except Exception:
+        pass
     migrate_config_dir()
     cfg = load_config()
     root = tk.Tk()

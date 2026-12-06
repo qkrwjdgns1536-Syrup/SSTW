@@ -286,6 +286,7 @@ class StickyNote(tk.Toplevel):
         self._fmt_btn("형광펜", self._pick_hl)
         self._init_fmt_tags()
         self._apply_spans(note)
+        self._install_fmt_inherit()
         self._sync_check_styles()
         self.text.bind("<Button-1>", self._on_text_click, add="+")
         self.text.bind("<Return>", self._on_text_return, add="+")
@@ -497,6 +498,52 @@ class StickyNote(tk.Toplevel):
                 pop.destroy()
         pop.bind("<FocusOut>", lambda e: pop.after(150, _maybe_close))
         pop.focus_force()
+
+    _FMT_PROXY_TCL = r"""
+namespace eval ::sstw_fmt {}
+proc ::sstw_fmt::proxy {orig args} {
+    if {[lindex $args 0] eq "insert" && [llength $args] >= 3 && [llength $args] <= 4} {
+        set s [lindex $args 2]
+        if {![regexp {[\u2610\u2611]} $s]} {
+            set idx [$orig index [lindex $args 1]]
+            set src $idx
+            if {[$orig compare $idx > 1.0]} { set src [$orig index "$idx -1c"] }
+            set inh {}
+            foreach t [$orig tag names $src] {
+                if {[string match {[fch]_*} $t]} { lappend inh $t }
+            }
+            if {[llength $inh]} {
+                if {[llength $args] == 3} { return [$orig insert $idx $s $inh] }
+                return [$orig insert $idx $s [concat [lindex $args 3] $inh]]
+            }
+        }
+    }
+    return [uplevel 1 [list $orig {*}$args]]
+}
+"""
+
+    def _install_fmt_inherit(self):
+        """[v2.12.18] 새로 입력한 글자가 앞 글자의 서식(크기·굵기·색·형광펜)을 이어받게 한다.
+        Tk 텍스트는 서식 있는 줄 안에 입력해도 새 글자에 태그를 붙이지 않아, 9pt 줄에
+        입력하면 새 글자(한글은 조합 중 글자부터)만 기본 11pt 로 커져 보였다 (사용자 실측).
+        영문 입력·붙여넣기·한글 조합(ime_fix 의 Tcl insert) 모두 이 경로를 지난다.
+        체크박스 기호(☐☑) 삽입은 그대로 둔다."""
+        try:
+            w = str(self.text)
+            orig = w + "__sstw_orig"
+            self.tk.eval(self._FMT_PROXY_TCL)
+            self.tk.call("rename", w, orig)
+            self.tk.eval("proc %s {args} {::sstw_fmt::proxy %s {*}$args}" % (w, orig))
+            self.text.bind("<Destroy>", lambda e, w=w: self._drop_fmt_proxy(w), add="+")
+        except tk.TclError:
+            pass
+
+    def _drop_fmt_proxy(self, w):
+        try:
+            if self.tk.call("info", "procs", w):
+                self.tk.call("rename", w, "")
+        except tk.TclError:
+            pass
 
     def _init_fmt_tags(self):
         """굵기×크기 조합 태그 8개 (f_굵기크기) — 글자마다 다른 서식 가능."""
@@ -908,12 +955,16 @@ class StickyNote(tk.Toplevel):
     def _drag_move(self, e):
         if getattr(self, "_resizer", None) is not None and self._resizer.active:
             return
+        if not hasattr(self, "_dx"):         # 누름 없이 놓기/끌기만 온 경우 (crash.log 실측)
+            return
         if (abs(e.x_root - self.winfo_x() - self._dx) > 3 or
                 abs(e.y_root - self.winfo_y() - self._dy) > 3):
             self._pin_moved = True
         self.geometry(f"+{e.x_root - self._dx}+{e.y_root - self._dy}")
 
     def _drag_end(self, e):
+        if not hasattr(self, "_dx"):         # [v2.12.18] AttributeError '_dx' (crash.log 실측)
+            return
         self.note["x"] = e.x_root - self._dx
         self.note["y"] = e.y_root - self._dy
         self.manager.store.update(self.note["id"], x=self.note["x"], y=self.note["y"])

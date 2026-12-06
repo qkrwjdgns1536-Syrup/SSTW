@@ -297,6 +297,21 @@ _src_up = open(updater.__file__, encoding="utf-8").read()
 check("fsync 는 쓰기로 연 파일에만 (읽기 전용 fsync = Windows Errno 9)",
       'open(staged, "rb") as f:\n            os.fsync' not in _src_up and "def stage_copy" in _src_up)
 
+# [v2.12.18] 새 SSTW 실행 시 PyInstaller 환경 변수 제거 (옛 임시 폴더 빌려 쓰기 방지)
+os.environ["_PYI_APPLICATION_HOME_DIR"] = r"C:\T\_MEI1"
+os.environ["_MEIPASS2"] = r"C:\T\_MEI1"
+_env = updater.clean_env()
+check("새 SSTW 환경: _PYI_/_MEIPASS 제거 + PYINSTALLER_RESET_ENVIRONMENT",
+      "_PYI_APPLICATION_HOME_DIR" not in _env and "_MEIPASS2" not in _env
+      and _env.get("PYINSTALLER_RESET_ENVIRONMENT") == "1")
+_kw = {}
+updater.subprocess.Popen = lambda args, **k: _kw.update(k)
+updater._spawn_hidden(["x.exe", "--after-update"])
+updater.subprocess.Popen = _orig_popen
+check("도우미·새 버전 실행에 깨끗한 환경 전달", "_PYI_APPLICATION_HOME_DIR" not in (_kw.get("env") or {"_PYI_APPLICATION_HOME_DIR": 1})
+      and _kw.get("stdin") is not None, _kw.keys())
+del os.environ["_PYI_APPLICATION_HOME_DIR"], os.environ["_MEIPASS2"]
+
 # ---------------------------------------------------------------- ③ 하루 자동 생성
 blocks = st.build_day_blocks(9 * 60, 7, 45, 10, 4, 65)
 names = [b["name"] for b in blocks]
@@ -441,6 +456,75 @@ check("투명도를 바꿨으면 그때만 재적용", _ap == ["alpha"], _ap)
 w.apply_transparency, w.apply_pin = _o1, _o2
 check("결과 표시: 학교 · 학교코드", st._where({"code": 95021, "name": "학교코드 95021", "region": ""}, "신길중학교")
       == "신길중학교 · 학교코드 95021", st._where({"code": 95021, "name": "학교코드 95021"}, "신길중학교"))
+
+# [v2.12.18] 업데이트 직후(--after-update)면 깨끗한 환경으로 한 번 다시 시작
+_sp = []
+_orig_sp = st.subprocess.Popen if hasattr(st, "subprocess") else None
+import subprocess as _subp
+_orig_subp_popen = _subp.Popen
+_subp.Popen = lambda args, **k: _sp.append((args, k))
+_argv = sys.argv
+sys.argv = ["SSTW.exe", "--after-update"]
+sys.frozen = True
+r1 = st._respawn_clean_if_needed()
+os.environ["SSTW_RESPAWNED"] = "1"
+r2 = st._respawn_clean_if_needed()
+del os.environ["SSTW_RESPAWNED"]
+sys.argv = ["SSTW.exe"]
+r3 = st._respawn_clean_if_needed()
+del sys.frozen
+sys.argv = _argv
+_subp.Popen = _orig_subp_popen
+check("업데이트 직후 → 깨끗한 환경으로 다시 시작 (한 번만)", r1 and not r2 and not r3 and len(_sp) == 1
+      and _sp[0][1]["env"].get("SSTW_RESPAWNED") == "1", (r1, r2, r3, len(_sp)))
+
+# [v2.12.18] 지난 SSTW 임시 폴더 정리 — 표시가 있는 폴더만
+_tb = os.path.join(tmp, "meitest")
+for n, mark in (("_MEIself", True), ("_MEIold", True), ("_MEIother", False)):
+    os.makedirs(os.path.join(_tb, n, "_tcl_data"), exist_ok=True)
+    open(os.path.join(_tb, n, "_tcl_data", "x.tcl"), "w").close()
+    if mark:
+        open(os.path.join(_tb, n, st._MEI_MARK), "w").close()
+sys._MEIPASS = os.path.join(_tb, "_MEIself")
+st._cleanup_stale_mei()
+del sys._MEIPASS
+check("SSTW 표시가 있는 지난 임시 폴더만 지움 (다른 앱 폴더·지금 폴더는 유지)",
+      not os.path.exists(os.path.join(_tb, "_MEIold")) and os.path.exists(os.path.join(_tb, "_MEIother"))
+      and os.path.exists(os.path.join(_tb, "_MEIself", st._MEI_MARK)))
+
+# [v2.12.18] 메모: 누름 없이 놓기만 와도 오류 없음 (crash.log '_dx')
+import memo as _memo
+class _E: x_root = 10; y_root = 10
+_n = _memo.StickyNote.__new__(_memo.StickyNote)
+try:
+    _memo.StickyNote._drag_end(_n, _E())
+    _memo.StickyNote._drag_move(_n, _E())
+    check("메모 끌기: _dx 없이 놓기/끌기 이벤트도 안전", True)
+except AttributeError as ex:
+    check("메모 끌기: _dx 없이 놓기/끌기 이벤트도 안전", False, ex)
+
+# [v2.12.18] 메모: 새 글자가 앞 글자 서식을 이어받음 (9pt 줄에 입력하면 커지던 문제)
+_nt = _memo.StickyNote.__new__(_memo.StickyNote)
+_top = tk.Toplevel(root)
+_nt.tk = _top.tk
+_nt.text = tk.Text(_top)
+_nt.text.pack()
+for _t in ("f_n9", "f_b13", "chkbox", "ime_comp"):
+    _nt.text.tag_configure(_t)
+_nt.text.insert("1.0", "작은글씨\n")
+_nt.text.tag_add("f_n9", "1.0", "1.4")
+_nt._install_fmt_inherit()
+_nt.text.insert("1.4", "가")
+check("서식 줄 끝에 입력한 글자 = 앞 글자 크기 이어받음", "f_n9" in _nt.text.tag_names("1.4"), _nt.text.tag_names("1.4"))
+_nt.text.insert("1.2", "나", "ime_comp")
+check("한글 조합 중 글자(태그 지정)도 서식 이어받음 + 조합 태그 유지",
+      {"f_n9", "ime_comp"} <= set(_nt.text.tag_names("1.2")), _nt.text.tag_names("1.2"))
+_nt.text.tk.eval("%s insert 1.0 x" % str(_nt.text))      # Tk 내부 바인딩처럼 Tcl 로 직접
+check("맨 앞 입력은 다음 글자 서식", "f_n9" in _nt.text.tag_names("1.0"))
+_nt.text.insert("2.0", "☐ ")
+check("체크박스 기호는 서식을 이어받지 않음", "f_n9" not in _nt.text.tag_names("2.0"))
+check("다른 명령(get/delete 등)은 그대로", _nt.text.get("1.0", "1.3") == "x작은")
+_top.destroy()
 
 # 업데이트 상태 글 — 줄바꿈 (잘림 방지)
 check("업데이트 상태 글 줄바꿈", int(sw.update_status.cget("wraplength")) > 0)
