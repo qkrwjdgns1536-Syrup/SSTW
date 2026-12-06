@@ -274,7 +274,10 @@ with open(st.CONFIG_PATH, "w") if os.makedirs(st.CONFIG_DIR, exist_ok=True) is N
     f.write("{not json")
 cfg = st.load_config()
 check("깨진 config 보관", any(n.startswith("config.json.broken-") for n in os.listdir(st.CONFIG_DIR)))
-check("깨진 config → 기본값으로 계속", isinstance(cfg, dict) and cfg.get("groups") == [])
+check("깨진 config → 기본값으로 계속", isinstance(cfg, dict)
+      and len(cfg.get("groups") or []) == 2
+      and all(any(b.get("name") == "출근" for b in g.get("blocks", [])) for g in cfg["groups"]),
+      [g.get("name") for g in (cfg.get("groups") or [])])
 
 # 위치 보정 (Win32 실패 시 주 화면 기준)
 from resize import clamp_to_screen
