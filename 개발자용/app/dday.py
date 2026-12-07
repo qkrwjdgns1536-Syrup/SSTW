@@ -14,7 +14,7 @@ import re
 import tkinter as tk
 import uuid
 from datetime import date, datetime
-from tkinter import messagebox
+import dialogs as messagebox   # [v2.12.20]
 
 DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")),
                         "SSTW")
@@ -537,7 +537,13 @@ class DdayWindow(tk.Toplevel):
         try:
             saved = ((self.widget_ref.cfg.get("win_pos") or {}).get("dday") or [])
             if len(saved) == 2:
-                x, y = int(saved[0]), int(saved[1])
+                # [v2.12.20] 타이머와 같은 모니터에 저장된 위치일 때만 (사용자 요청)
+                from resize import same_monitor
+                m = self.master
+                if same_monitor((int(saved[0]), int(saved[1]), W, H),
+                                (m.winfo_x(), m.winfo_y(), m.winfo_width(), m.winfo_height()),
+                                sw, sh):
+                    x, y = int(saved[0]), int(saved[1])
         except Exception:
             pass
         # 어떤 경우에도 창 전체가 그 모니터 안에 보이게 (저장된 위치가 화면 밖이어도)

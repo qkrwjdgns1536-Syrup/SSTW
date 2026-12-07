@@ -26,7 +26,7 @@ def _cp(src, dst):
 import time
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import messagebox
+import dialogs as messagebox   # [v2.12.20] 메모 위에 뜨는 확인 창
 import uuid
 
 from collapse import CollapseCircle
@@ -545,6 +545,7 @@ proc ::sstw_fmt::proxy {orig args} {
             set idx [$orig index [lindex $args 1]]
             set src $idx
             if {[$orig compare $idx > 1.0]} { set src [$orig index "$idx -1c"] }
+            if {"chkbox" in [$orig tag names $src]} { set src $idx }
             set inh {}
             foreach t [$orig tag names $src] {
                 if {[string match {[fch]_*} $t]} { lappend inh $t }
@@ -793,6 +794,11 @@ proc ::sstw_fmt::proxy {orig args} {
         for ln in range(1, n + 1):
             raw = self.text.get(f"{ln}.0", f"{ln}.end")
             if raw.startswith(("☐ ", "☑ ")):
+                # [v2.12.20] 박스와 뒤 한 칸은 굵게·크기 서식을 받지 않는다 — 줄을 통째로
+                # 선택해 A+/A− 를 하면 박스까지 커져 줄마다 박스 크기가 제각각이었다 (사용자 실측)
+                for t in self.text.tag_names(f"{ln}.0") + self.text.tag_names(f"{ln}.1"):
+                    if t.startswith("f_"):
+                        self.text.tag_remove(t, f"{ln}.0", f"{ln}.2")
                 self.text.tag_add("chkbox", f"{ln}.0", f"{ln}.2")
                 # 줄 끝 줄바꿈까지 포함 — 그래야 나중에 이어 친 글자도 이 태그를 물려받아
                 # 줄바꿈된 줄이 맨 왼쪽으로 튀어나오지 않는다 (예전 버그)
@@ -803,6 +809,11 @@ proc ::sstw_fmt::proxy {orig args} {
                 self.text.tag_add("done", f"{ln}.0", f"{ln}.end")
             else:
                 self.text.tag_remove("done", f"{ln}.0", f"{ln}.end")
+        try:
+            self.text.tag_raise("chkbox")      # 남은 서식이 있어도 박스 글꼴이 이긴다
+            self.text.tag_raise("sel")
+        except tk.TclError:
+            pass
 
     def _chk_indent(self):
         """박스('☐ ') 폭 = 줄바꿈된 줄의 들여쓰기 위치."""
@@ -814,12 +825,14 @@ proc ::sstw_fmt::proxy {orig args} {
     @_undoable
     def _toggle_line_check(self, line):
         raw = self.text.get(f"{line}.0", f"{line}.end")
+        # [v2.12.20] 박스 기호 한 글자만 바꾼다 — 예전엔 '☐ ' 두 글자를 지우고 다시 넣어
+        # 뒤 한 칸이 서식을 잃고, 그 뒤에 치는 글자 크기가 바뀌었다 (사용자 실측)
         if raw.startswith("☐ "):
-            self.text.delete(f"{line}.0", f"{line}.2")
-            self.text.insert(f"{line}.0", "☑ ")
+            self.text.insert(f"{line}.1", "☑")
+            self.text.delete(f"{line}.0", f"{line}.1")
         elif raw.startswith("☑ "):
-            self.text.delete(f"{line}.0", f"{line}.2")
-            self.text.insert(f"{line}.0", "☐ ")
+            self.text.insert(f"{line}.1", "☐")
+            self.text.delete(f"{line}.0", f"{line}.1")
         else:
             return
         self._sync_check_styles()
@@ -1131,7 +1144,13 @@ proc ::sstw_fmt::proxy {orig args} {
         dlg.title("메모 닫기")
         dlg.wm_attributes("-topmost", True)
         dlg.configure(bg="#fffbe0")
-        dlg.geometry("380x190")
+        try:      # [v2.12.20] 이 메모 위 가운데
+            from resize import center_over, win_rect
+            x, y = center_over(win_rect(self), 380, 190,
+                               self.winfo_screenwidth(), self.winfo_screenheight())
+            dlg.geometry(f"380x190+{x}+{y}")
+        except Exception:
+            dlg.geometry("380x190")
         dlg.resizable(False, False)
         tk.Label(dlg, text="⚠ 이 메모를 어떻게 할까요?",
                  font=("Malgun Gothic", 11, "bold"), bg="#fffbe0", fg=NOTE_TEXT
@@ -1167,7 +1186,7 @@ proc ::sstw_fmt::proxy {orig args} {
 
     def delete_permanently(self):
         """확인 후 이 메모를 완전히 삭제."""
-        if messagebox.askyesno("메모 삭제", "이 메모를 완전히 지울까요?\n(되돌릴 수 없어요)"):
+        if messagebox.askyesno("메모 삭제", "이 메모를 완전히 지울까요?\n(되돌릴 수 없어요)", parent=self):
             self.manager.delete_note(self)
 
     # -- 편집 단축키 -------------------------------------------------------
@@ -1400,15 +1419,25 @@ class NoteManager:
                 x = near.winfo_x()
                 y = near.winfo_y() + near.winfo_height() + 8
                 y += (n % 4) * 24          # 여러 메모는 사각지지 않게 조금씩 어긋나게
-                if y + NOTE_H > sh - 8:    # 아래가 화면 밖이면 타이머 위로
-                    y = max(8, near.winfo_y() - NOTE_H - 8)
             except Exception:
                 x, y = (sw - NOTE_W) // 2, (sh - NOTE_H) // 2
         else:
             x, y = (sw - NOTE_W) // 2 + (n % 5) * 28, (sh - NOTE_H) // 2 + (n % 5) * 28
-        # 화면 밖으로 나가지 않게 보정
-        x = max(8, min(x, sw - NOTE_W - 8))
-        y = max(8, min(y, sh - NOTE_H - 8))
+        # 화면 밖으로 나가지 않게 보정 — [v2.12.20] 주 모니터가 아니라 타이머가 있는 모니터 기준
+        # (예전엔 주 화면 폭으로 잘라 보조 모니터 타이머의 메모가 주 모니터로 끌려갔다)
+        try:
+            from resize import work_area, clamp_in
+            if near is not None:
+                l, t, r, b = work_area(near.winfo_x() + near.winfo_width() // 2,
+                                       near.winfo_y() + near.winfo_height() // 2, sw, sh)
+            else:
+                l, t, r, b = 0, 0, sw, sh
+            if y + NOTE_H > b - 8 and near is not None:     # 아래가 모자라면 타이머 위로
+                y = max(t + 8, near.winfo_y() - NOTE_H - 8)
+            x, y = clamp_in(x, y, NOTE_W, NOTE_H, (l + 8, t + 8, r - 8, b - 8))
+        except Exception:
+            x = max(8, min(x, sw - NOTE_W - 8))
+            y = max(8, min(y, sh - NOTE_H - 8))
         note = {
             "id": uuid.uuid4().hex[:12],
             "title": "",

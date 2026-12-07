@@ -22,7 +22,9 @@ import tkinter as tk
 import tkinter.font as tkfont
 from ctypes import wintypes
 from datetime import datetime
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk
+import dialogs as messagebox   # [v2.12.20] 띄운 창 위에 뜨는 확인 창
+import dialogs as simpledialog
 
 import updater
 import ime_fix
@@ -151,7 +153,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.19"
+APP_VERSION = "2.12.20"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -189,6 +191,75 @@ def _merge_period(items):
         if b and b not in bases:
             bases.append(b)
     return " · ".join(bases) if bases else ""
+
+
+def _period_no(block):
+    """'3교시' 블록 → 3 (교시 블록이 아니면 None)."""
+    if not block:
+        return None
+    m = re.match(r"\s*(\d+)\s*교시", str(block.get("name", "")))
+    return int(m.group(1)) if m else None
+
+
+def period_marks(blocks, sec_of_day):
+    """[v2.12.20] (지금 교시, 다음 교시) — 수업 중이면 다음은 None (시간표 칸 강조용)."""
+    cur = nxt = None
+    for b in blocks or ():
+        if b["start"] * 60 <= sec_of_day < b["end"] * 60:
+            cur = _period_no(b)
+            if cur is not None:
+                return cur, None
+    for b in blocks or ():
+        if b["start"] * 60 > sec_of_day and _period_no(b) is not None:
+            nxt = _period_no(b)
+            break
+    return None, nxt
+
+
+def next_lesson_spans(blocks, nxt, lesson_of, hour12=False, with_start=True):
+    """[v2.12.20] 쉬는 시간 '다음:' 줄 — 다음 수업이 어느 반인지 (사용자 요청).
+    lesson_of(교시) → '1-3 수학' / '' (공강) / None (내 수업 정보 없음).
+    반환 None = 내 수업 정보가 없어 예전 표시 그대로."""
+    p = _period_no(nxt)
+    if p is None:
+        return None
+    lesson = lesson_of(p)
+    if lesson is None:
+        return None
+    if lesson:
+        out = [("다음: ", "t"), (f"{p}교시 ", "t"), (lesson, "class"), (" ", "t"),
+               (fmt_hm(nxt["start"], hour12), "time")]
+        return out + ([(" 시작", "t")] if with_start else [])
+    # 다음 교시가 공강 → 그 뒤 첫 수업을 미리 알려준다
+    for b in blocks:
+        q = _period_no(b)
+        if b["start"] > nxt["start"] and q is not None:
+            lq = lesson_of(q)
+            if lq:
+                return [("다음: ", "t"), (f"{p}교시 공강 · ", "t"), (f"{q}교시 ", "t"),
+                        (lq, "class"), (" ", "t"), (fmt_hm(b["start"], hour12), "time")]
+    return [("다음: ", "t"), (f"{p}교시 공강 · ", "t"), ("오늘 수업 끝", "class")]
+
+
+def fit_spans(spans, max_px, measure):
+    """줄글이 위젯 폭을 넘으면 ' 시작' → 시각 순으로 빼고, 그래도 넘으면 끝을 '…' 로."""
+    out = list(spans)
+    tot = lambda sp: sum(measure(t) for t, _k in sp)
+    if tot(out) <= max_px:
+        return out
+    out = [x for x in out if x != (" 시작", "t")]
+    if tot(out) > max_px:
+        out = [x for x in out if x[1] != "time"]
+        while out and out[-1] == (" ", "t"):
+            out.pop()
+    while out and tot(out) > max_px:
+        t, k = out[-1]
+        t = t.rstrip("…")
+        if len(t) <= 1:
+            out.pop()
+            continue
+        out[-1] = (t[:-1] + "…", k)
+    return out
 
 
 def tw_detect_changes(tweek, who=""):
@@ -1084,14 +1155,37 @@ class Widget:
         if not m:
             return ""
         p = int(m.group(1))
-        try:
-            ymd = datetime.today().strftime("%Y%m%d")
-            v = (self._teacher_week or {}).get((ymd, p))
-            if v:
-                return str(v[0]) if isinstance(v, (tuple, list)) else str(v)
-        except Exception:
-            pass
+        # [v2.12.20] 예전엔 교사 시간표를 (날짜, 교시) 키로 찾아 늘 못 찾고 학급 과목만 나왔다
+        mine = self._my_lesson(p)
+        if mine is not None:
+            return mine            # '' = 공강 → 준비 알림 없음
         return self._tt_subjects.get(p, "")
+
+    def _my_lesson(self, p, ymd=None):
+        """[v2.12.20] 오늘 p교시 내 수업 → '1-3 수학' / '' (공강) / None (내 수업 정보 없음)."""
+        try:
+            n = self.cfg.get("neis") or {}
+            if not (n.get("mine") or n.get("teacher")):
+                return None
+            week = self._filter_week(self._teacher_week or {}) or {}
+            if not any(week.values()):
+                return None
+            ymd = ymd or datetime.now().strftime("%Y%m%d")
+            its = [(subj, cls) for pp, subj, cls in (week.get(ymd) or [])
+                   if _as_int(pp) == p]
+            return _merge_period(its)
+        except Exception:
+            return None
+
+    def _period_marks(self):
+        """(지금 교시, 다음 교시) — 시간표 창 칸 강조용."""
+        now = datetime.now()
+        group = group_for_today(self.cfg.get("groups", []), now.weekday())
+        try:
+            blocks = sorted_blocks(group["blocks"]) if group and group.get("blocks") else []
+        except Exception:
+            blocks = []
+        return period_marks(blocks, now.hour * 3600 + now.minute * 60 + now.second)
 
     def _neis_refresh(self, force=False):
         """오늘 시간표+급식 백그라운드 가져오기 (학교 설정이 있을 때만)."""
@@ -1447,8 +1541,31 @@ class Widget:
         if self._neis_day != ymd:
             self._neis_refresh()
         subjects = self._tt_subjects
-        # 수업 준비 알림: 다음 수업이 임박하면 과목을 알려준다
+        # [v2.12.20] 쉬는 시간: 다음 수업이 있는지·어느 반인지 (사용자 요청)
         nx = st.get("next_block")
+        try:
+            cur_b = st.get("block")
+            if st["state"] == "gap" and nx is not None:
+                sp = next_lesson_spans(blocks, nx, self._my_lesson, hour12)
+                if sp:
+                    st = dict(st, spans=sp)
+            elif (st["state"] == "in" and nx is not None and _period_no(cur_b) is None
+                  and cur_b.get("name") != "퇴근"):          # 점심·조회 중
+                sp = next_lesson_spans(blocks, nx, self._my_lesson, hour12, with_start=False)
+                if sp:
+                    st = dict(st, spans=[(fmt_hm(cur_b["end"], hour12), "time"),
+                                         (" 종료  ·  ", "t")] + sp)
+            # 시간표 창: 교시가 바뀌면 칸 강조를 다시 칠한다
+            marks = (ymd, period_marks(blocks, sec_of_day))
+            if marks != getattr(self, "_last_marks", None):
+                first = getattr(self, "_last_marks", None) is None
+                self._last_marks = marks
+                ttw = getattr(self, "_tt_win", None)
+                if not first and ttw is not None and ttw.winfo_exists():
+                    ttw.refresh()
+        except Exception:
+            pass
+        # 수업 준비 알림: 다음 수업이 임박하면 과목을 알려준다
         if st["state"] in ("gap", "before") and st["countdown"] is not None \
                 and st["countdown"] <= int(self.cfg.get("prep_minutes", 3)) * 60:
             subj = self._subject_of(nx)
@@ -1458,7 +1575,10 @@ class Widget:
             # 일정 중에도 오늘 날짜를 함께 보여준다 (과목을 알면 함께 표시)
             ttl = st["title"]
             m = re.search(r"(\d+)\s*교시", ttl)
-            if m and int(m.group(1)) in subjects:
+            mine = self._my_lesson(int(m.group(1))) if (m and st["state"] == "in") else None
+            if mine is not None:                     # [v2.12.20] 수업 중: 지금 들어간 반
+                ttl = f"{ttl} {mine or '공강'}"
+            elif m and int(m.group(1)) in subjects:
                 ttl = f"{ttl} {subjects[int(m.group(1))]}"
             # [v2.12 디자인] 예전엔 "2026년 12월 4일 (금) · 지금 · 3교시" 를 한 줄에 넣어
             # 기본 크기에서 정작 중요한 '3교시'가 말줄임(…)으로 잘렸다.
@@ -1642,6 +1762,8 @@ class Widget:
             self._line_items += [track, bar]
         time_col = c["fg_alert"] if mode != "normal" else c["time"]
         text_col = c["muted"] if mode == "normal" else (c["text_warn"] if mode == "warn" else c["text_urgent"])
+        cls_col = c["accent"] if mode == "normal" else time_col
+        spans = fit_spans(spans, self.w - 40, self.line_font.measure)
         widths = [self.line_font.measure(t) for t, _ in spans]
         # 하루 진행 글씨: 줄글과 겹치면 생략
         if day_label and sum(widths) + self.line_font.measure(day_label) + 16 <= self.w - 40:
@@ -1650,7 +1772,7 @@ class Widget:
                                         fill=text_col, font=self.line_font))
         x = 20
         for (text, kind), wd in zip(spans, widths):
-            col = time_col if kind == "time" else text_col
+            col = time_col if kind == "time" else (cls_col if kind == "class" else text_col)
             item = self.canvas.create_text(x, self.h - 40, text=text, anchor="w",
                                            fill=col, font=self.line_font)
             self._line_items.append(item)
@@ -1710,11 +1832,13 @@ class NeisWindow(tk.Toplevel):
             wy = max(my + 8, py - 308)
         wx = max(mx + 8, min(wx, mx + mw - win_w - 8))
         # 창 위치 기억 — 사용자가 옮긴 곳에서 다시 열린다 (사용자 요청)
+        # [v2.12.20] 단, 타이머와 같은 모니터일 때만 — 타이머를 옮겼으면 타이머 근처로 (사용자 요청)
         saved = ((self.widget.cfg.get("win_pos") or {}).get(mode) or [])
         if len(saved) == 2:
             sx, sy = int(saved[0]), int(saved[1])
             smx, smy, smw, smh = _monitor_rect_for(sx + win_w // 2, sy + 20)
-            if smx <= sx <= smx + smw - 40 and smy <= sy <= smy + smh - 40:
+            if smx <= sx <= smx + smw - 40 and smy <= sy <= smy + smh - 40 \
+                    and (smx, smy, smw, smh) == (mx, my, mw, mh):
                 wx, wy = sx, sy
         self._last_xy = None
         self._save_job = None
@@ -1858,6 +1982,10 @@ class NeisWindow(tk.Toplevel):
     def _cur_period_num(self):
         """지금 교시 번호 (사용자 시간표 기준) — 표에서 칸을 칠하려고 (사용자 요청)."""
         try:
+            return self.widget._period_marks()[0]
+        except Exception:
+            pass
+        try:
             import re as _re
             now = datetime.now()
             if now.weekday() > 4:
@@ -1917,7 +2045,11 @@ class NeisWindow(tk.Toplevel):
             else:
                 maxp = max(maxp, max((_as_int(k) for k in dd.keys()), default=0))
         lunch = maxp >= 5    # 4·5교시 사이 점심시간 (사용자 요청)
-        cur_p = self._cur_period_num()   # 지금 교시 강조용 (사용자 요청)
+        # [v2.12.20] 지금 교시 = 칸 채움, 쉬는 시간이면 다음 교시 = 칸 테두리 (사용자 요청)
+        try:
+            cur_p, next_p = w._period_marks()
+        except Exception:
+            cur_p, next_p = self._cur_period_num(), None
         # 구분선: 프레임 배경(track)이 1px 틈으로 보이는 격자 (사용자 요청)
         grid = tk.Frame(self.tt_frame, bg=c["track"])
         grid.pack(fill="both", expand=True, padx=6, pady=(2, 6))
@@ -1930,8 +2062,10 @@ class NeisWindow(tk.Toplevel):
                                           padx=1, pady=1)
         for p in range(1, max(maxp, 1) + 1):
             row = p + 1 + (1 if lunch and p > 4 else 0)
-            tk.Label(grid, text=f"{p}교시", font=("Segoe UI", 8),
-                     bg=c["bg"], fg=c["muted"], width=5
+            row_hi = p in (cur_p, next_p) and ymd in days
+            tk.Label(grid, text=f"{p}교시",
+                     font=("Segoe UI", 8, "bold") if row_hi else ("Segoe UI", 8),
+                     bg=c["bg"], fg=c["accent"] if row_hi else c["muted"], width=5
                      ).grid(row=row, column=0, sticky="nsew", padx=1, pady=1)
             for ci, d in enumerate(days, start=1):
                 dd = week.get(d) or {}
@@ -1945,14 +2079,21 @@ class NeisWindow(tk.Toplevel):
                     txt = dd.get(p, "") or dd.get(str(p), "")
                 # 지금 교시 = 배경 강조 (사용자 요청: 목요일 3교시면 딱 그 칸)
                 now_hi = (cur_p is not None and d == ymd and p == cur_p)
-                tk.Label(grid, text=txt,
-                         font=("Segoe UI", 8, "bold") if (chg or now_hi) else ("Segoe UI", 8),
+                next_hi = (next_p is not None and d == ymd and p == next_p)
+                cell = tk.Label(grid, text=txt,
+                         font=("Segoe UI", 8, "bold") if (chg or now_hi or next_hi) else ("Segoe UI", 8),
                          wraplength=80,
                          justify="center",
                          bg=c["accent"] if now_hi else (c["track"] if chg else c["bg"]),
-                         fg=c["on_accent"] if now_hi else (c["accent"] if chg else c["fg"]),
-                         padx=1, pady=2).grid(row=row, column=ci, sticky="nsew",
-                                              padx=1, pady=1)
+                         fg=c["on_accent"] if now_hi else (c["accent"] if (chg or next_hi) else c["fg"]),
+                         padx=1, pady=2)
+                if next_hi:      # 테두리만 — 크기가 같도록 안쪽 여백을 그만큼 줄인다
+                    cell.configure(highlightthickness=2, highlightbackground=c["accent"],
+                                   highlightcolor=c["accent"], padx=0, pady=0)
+                    cell._sstw_mark = "next"
+                elif now_hi:
+                    cell._sstw_mark = "now"
+                cell.grid(row=row, column=ci, sticky="nsew", padx=1, pady=1)
         if lunch:    # 점심시간 막대 (4·5교시 사이 — 가로로 긴 막대, 사용자 요청)
             tk.Label(grid, text="🍚 점심시간", font=("Segoe UI", 8),
                      bg=c["track"], fg=c["muted"], pady=2
@@ -2115,7 +2256,15 @@ class SettingsWindow(tk.Toplevel):
         self.title(f"{APP_NAME} 설정")
         self.configure(bg="#f4f5f8")
         # 일반 창처럼 동작 (항상 위 고정 아님 — 사용자 요청)
-        self.geometry("620x640")   # 설정창 축소 (내용에 맞게 — 사용자 요청)
+        # [v2.12.20] 타이머 옆(같은 모니터)에 연다 — 예전엔 위치를 정하지 않아 Windows 가
+        # 주 모니터에 띄웠다 (타이머는 보조 모니터에 있는데 — 사용자 요청)
+        try:
+            from resize import place_beside, win_rect
+            x, y = place_beside(win_rect(widget.root), 620, 640 + 40,
+                                self.winfo_screenwidth(), self.winfo_screenheight())
+            self.geometry(f"620x640+{x}+{y}")
+        except Exception:
+            self.geometry("620x640")   # 설정창 축소 (내용에 맞게 — 사용자 요청)
         self.resizable(False, False)
         try:
             self.iconbitmap(widget.root.wm_iconbitmap())  # 부모 아이콘 상속 시도
@@ -2399,7 +2548,13 @@ class SettingsWindow(tk.Toplevel):
     def open_paste(self):
         dlg = tk.Toplevel(self)
         dlg.title("목록 붙여넣기")
-        dlg.geometry("520x360")
+        try:      # [v2.12.20] 설정창 위 가운데
+            from resize import center_over, win_rect
+            x, y = center_over(win_rect(self), 520, 360,
+                               self.winfo_screenwidth(), self.winfo_screenheight())
+            dlg.geometry(f"520x360+{x}+{y}")
+        except Exception:
+            dlg.geometry("520x360")
         tk.Label(dlg, text="시간표를 한 줄에 하나씩 붙여넣으세요. 시작·종료 시각을 자동으로 찾아요.\n"
                            "예) 1교시 09:00 09:50  /  09:00~09:50 수학  /  오전 9:00 - 오전 9:50",
                  justify="left", anchor="w", font=("Segoe UI", 9)).pack(fill="x", padx=10, pady=8)
@@ -3423,9 +3578,9 @@ class SettingsWindow(tk.Toplevel):
                 _json.dump({"app": "SSTW", "backup": 1, "exported":
                             datetime.now().isoformat(), "files": files}, f,
                            ensure_ascii=False, indent=1)
-            messagebox.showinfo("백업 완료", f"백업을 저장했어요\n{path}")
+            messagebox.showinfo("백업 완료", f"백업을 저장했어요\n{path}", parent=self)
         except Exception as ex:
-            messagebox.showerror("백업 실패", f"저장하지 못했어요\n{ex}")
+            messagebox.showerror("백업 실패", f"저장하지 못했어요\n{ex}", parent=self)
 
     def import_backup(self):
         """백업 가져오기 — 백업 파일을 적용하고 재시작한다."""
@@ -3444,14 +3599,14 @@ class SettingsWindow(tk.Toplevel):
                 raise ValueError("백업 형식이 아니에요")
             if not messagebox.askyesno(
                     "백업 적용",
-                    "지금의 학교·시간표·메모·D-Day를 백업 내용으로 바꿔요.\n계속할까요?"):
+                    "지금의 학교·시간표·메모·D-Day를 백업 내용으로 바꿔요.\n계속할까요?", parent=self):
                 return
             for name, content in files.items():
                 if content is None or name not in ("config.json", "notes.json", "ddays.json"):
                     continue
                 with open(os.path.join(CONFIG_DIR, name), "w", encoding="utf-8") as f:
                     _json.dump(content, f, ensure_ascii=False)
-            if messagebox.askyesno("백업 적용 완료", "재시작하면 백업이 반영돼요.\n지금 재시작할까요?"):
+            if messagebox.askyesno("백업 적용 완료", "재시작하면 백업이 반영돼요.\n지금 재시작할까요?", parent=self):
                 try:
                     os.startfile(sys.executable)
                 except Exception:
@@ -3459,7 +3614,7 @@ class SettingsWindow(tk.Toplevel):
                 sys.stdout.flush()
                 os._exit(0)
         except Exception as ex:
-            messagebox.showerror("백업 실패", f"가져오지 못했어요\n{ex}")
+            messagebox.showerror("백업 실패", f"가져오지 못했어요\n{ex}", parent=self)
 
     def check_update(self):
         self.update_status.config(text=f"현재 버전 v{APP_VERSION} · 업데이트 확인 중...")

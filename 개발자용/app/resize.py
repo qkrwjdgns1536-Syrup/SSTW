@@ -63,6 +63,72 @@ def clamp_to_screen(x, y, w, h, sw, sh):
     return x, y
 
 
+def work_area(x, y, sw=1920, sh=1080):
+    """[v2.12.20] (x, y) 가 속한(없으면 가장 가까운) 모니터의 작업 영역 (l, t, r, b).
+    Win32 를 못 쓰는 환경이면 주 화면(sw×sh)."""
+    try:
+        pt = wintypes.POINT(int(x), int(y))
+        u = ctypes.windll.user32
+        hmon = u.MonitorFromPoint(pt, 2)
+        mi = _MONINFO()
+        mi.cbSize = ctypes.sizeof(_MONINFO)
+        if hmon and u.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+            r = mi.rcWork
+            return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    return 0, 0, sw, sh
+
+
+def win_rect(win):
+    """창의 화면 위치·크기 (x, y, w, h) — 아직 안 그려졌으면 요청 크기."""
+    try:
+        win.update_idletasks()
+    except Exception:
+        pass
+    w = win.winfo_width()
+    h = win.winfo_height()
+    if w <= 1 or h <= 1:
+        w, h = win.winfo_reqwidth(), win.winfo_reqheight()
+    return win.winfo_rootx(), win.winfo_rooty(), w, h
+
+
+def same_monitor(rect_a, rect_b, sw=1920, sh=1080):
+    """두 창(x, y, w, h)의 가운데가 같은 모니터 작업 영역에 있나."""
+    ax, ay, aw, ah = rect_a
+    bx, by, bw, bh = rect_b
+    return (work_area(ax + aw // 2, ay + ah // 2, sw, sh) ==
+            work_area(bx + bw // 2, by + bh // 2, sw, sh))
+
+
+def place_beside(anchor, w, h, sw=1920, sh=1080, gap=8):
+    """[v2.12.20] 기준 창(타이머) '옆'에 w×h 창을 둘 자리 — 같은 모니터 안에서
+    오른쪽 → 왼쪽 → 아래 → 위 순으로 들어가는 곳, 없으면 그 모니터 가운데.
+    (설정창이 타이머가 있는 보조 모니터가 아니라 주 모니터에 뜨던 문제 — 사용자 요청)"""
+    ax, ay, aw, ah = anchor
+    l, t, r, b = work_area(ax + aw // 2, ay + ah // 2, sw, sh)
+    tries = ((ax + aw + gap, ay), (ax - w - gap, ay),
+             (ax, ay + ah + gap), (ax, ay - h - gap))
+    for x, y in tries:
+        if x >= l and x + w <= r and y + h <= b + h // 3 and y >= t:
+            return clamp_in(x, y, w, h, (l, t, r, b))
+    return clamp_in(l + (r - l - w) // 2, t + (b - t - h) // 2, w, h, (l, t, r, b))
+
+
+def center_over(parent, w, h, sw=1920, sh=1080):
+    """부모 창(x, y, w, h) 가운데 — 부모가 있는 모니터 안으로."""
+    px, py, pw, ph = parent
+    area = work_area(px + pw // 2, py + ph // 2, sw, sh)
+    return clamp_in(px + (pw - w) // 2, py + (ph - h) // 2, w, h, area)
+
+
+def clamp_in(x, y, w, h, area):
+    l, t, r, b = area
+    x = max(l, min(int(x), r - w))
+    y = max(t, min(int(y), b - h))
+    return x, y
+
+
 def force_bottom(win):
     """창을 z-순서 맨 아래로 내린다 (topmost 해제 상태에서만 의미 있음)."""
     try:
