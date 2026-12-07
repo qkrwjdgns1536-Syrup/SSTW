@@ -526,6 +526,80 @@ check("체크박스 기호는 서식을 이어받지 않음", "f_n9" not in _nt.
 check("다른 명령(get/delete 등)은 그대로", _nt.text.get("1.0", "1.3") == "x작은")
 _top.destroy()
 
+# ---------------------------------------------------------------- [v2.12.19] 메모 되돌리기 (서식 포함)
+_mdir = tempfile.mkdtemp()
+_mgr = _memo.NoteManager(root, os.path.join(_mdir, "notes.json"))
+_w = _mgr.new_note()
+_t = _w.text
+_memo.HIST_GAP = -1.0                     # 테스트: 입력마다 한 단계
+def _typed(txt, at="end-1c"):
+    _t.insert(at, txt); _w._hist_sync()
+def _state():
+    return _t.get("1.0", "end-1c"), [x[2] for x in _w._collect_spans()]
+_typed("하늘")
+_typed("바다")
+check("기본 Tk undo 끔 (서식과 엇갈리지 않게)", str(_t.cget("undo")) in ("0", "False"))
+check("되돌릴 게 있으면 ↶ 진하게", str(_w.undo_btn.cget("fg")) == _memo.NOTE_MUTE, _w.undo_btn.cget("fg"))
+check("다시 실행할 게 없으면 ↷ 흐리게", str(_w.redo_btn.cget("fg")) != _memo.NOTE_MUTE)
+_t.tag_add("sel", "1.0", "1.2")
+_w._set_hl("1.0", "1.2", "#fff176")
+check("형광펜 칠해짐", "h_#fff176" in _t.tag_names("1.0"))
+_w._undo()
+check("형광펜 뒤 Ctrl+Z → 형광펜만 사라지고 글자는 그대로 (사용자 실측 버그)",
+      _state() == ("하늘바다", []), _state())
+_w._redo()
+check("Ctrl+Shift+Z → 형광펜 다시", "h_#fff176" in _t.tag_names("1.0") and _t.get("1.0", "end-1c") == "하늘바다")
+_w._undo()
+_t.tag_add("sel", "1.2", "1.4")
+_w._toggle_bold()
+check("굵게 적용", any(x.startswith("f_b") for x in _t.tag_names("1.2")))
+check("새 작업 하면 다시 실행 목록 비움", not _w._redo_stack)
+_w._bump_size(1)
+_w._undo()
+check("크기 되돌리기 → 굵게 상태로", any(x.startswith("f_b") for x in _t.tag_names("1.2")), _t.tag_names("1.2"))
+_w._undo()
+check("굵게 되돌리기", not any(x.startswith("f_b") for x in _t.tag_names("1.2")), _t.tag_names("1.2"))
+_w._set_color("1.0", "1.4", "#e53935")
+_w._undo()
+check("글색 되돌리기", not any(x.startswith("c_") for x in _t.tag_names("1.0")))
+_w._undo()
+check("그다음 Ctrl+Z → 마지막 입력('바다') 취소", _t.get("1.0", "end-1c") == "하늘", _t.get("1.0", "end-1c"))
+_w._undo(); _w._undo()
+check("끝까지 되돌리면 빈 메모, 더 눌러도 안전", _t.get("1.0", "end-1c") == "" and not _w._undo_stack)
+check("되돌릴 게 없으면 ↶ 흐리게", str(_w.undo_btn.cget("fg")) != _memo.NOTE_MUTE)
+_w._redo(); _w._redo()
+check("다시 실행 두 번 → '하늘바다'", _t.get("1.0", "end-1c") == "하늘바다", _t.get("1.0", "end-1c"))
+# 입력 묶음: 1초 안에 친 글자는 한 단계
+_memo.HIST_GAP = 1.0
+_w._hist_reset()
+for ch in "abc":
+    _typed(ch)
+_w._undo()
+check("쉬지 않고 친 글자는 한 번에 되돌림", _t.get("1.0", "end-1c") == "하늘바다", _t.get("1.0", "end-1c"))
+# 한글 조합 중엔 기록·되돌리기 안 함
+_t.insert("end", "ㅎ", "ime_comp"); _w._hist_sync()
+_n_before = len(_w._undo_stack) + len(_w._redo_stack)
+_w._undo()
+check("한글 조합 중 Ctrl+Z 는 무시 (조합 글자 보존)", _t.get("1.0", "end-1c").endswith("ㅎ"))
+_t.delete("1.0", "end"); _t.tag_remove("ime_comp", "1.0", "end")
+# 체크박스 모드 전환도 되돌리기
+_w._hist_reset()
+_typed("할일")
+_w.check_var.set(True); _w._on_checkbtn()
+check("체크 모드 켜짐", _t.get("1.0", "end-1c") == "☐ 할일")
+_w._undo()
+check("체크 모드 되돌리기 → 박스 사라지고 모드 꺼짐",
+      _t.get("1.0", "end-1c") == "할일" and not _w.check_mode and not _w.check_var.get(),
+      (_t.get("1.0", "end-1c"), _w.check_mode))
+# 단축키 연결
+_b = {k: _t.bind(k) for k in ("<Control-z>", "<Control-Shift-Z>", "<Control-y>", "<Control-Z>")}
+check("Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y 연결", all(_b.values()), _b)
+_w._undo_stack[:] = [("x", (), False, 0)]; _w._hist_buttons()
+_w.apply_color("#cfe8ff", "#a8c8e8")
+check("메모 색 바꿔도 화살표 배경 같은 색", str(_w.undo_btn.cget("bg")) == "#cfe8ff")
+_w._undo()
+check("되돌린 뒤 저장 대상 표시(dirty)", _mgr.dirty is True)
+
 # 업데이트 상태 글 — 줄바꿈 (잘림 방지)
 check("업데이트 상태 글 줄바꿈", int(sw.update_status.cget("wraplength")) > 0)
 

@@ -23,6 +23,7 @@ def _cp(src, dst):
     with open(dst, "wb") as f:
         f.write(d)
 
+import time
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import messagebox
@@ -38,6 +39,30 @@ NOTE_MUTE = "#93824d"
 NOTE_SEL = "#e8d98a"       # 선택 영역 (하얀색 방지)
 NOTE_W, NOTE_H = 320, 280
 MIN_W, MIN_H = 200, 150
+HIST_MAX = 200          # [v2.12.19] 되돌리기 최대 단계
+HIST_GAP = 1.0          # 이 시간(초) 넘게 쉬면 입력을 새 되돌리기 단계로 나눈다
+HIST_BURST = 5.0        # 쉬지 않고 계속 쳐도 이 시간마다 단계를 나눈다
+
+
+def _undoable(fn):
+    """[v2.12.19] 서식·체크 작업을 되돌리기 한 단계로 기록한다.
+    Tk Text 의 기본 undo 는 글자 입력/삭제만 기억하고 태그(굵게·크기·색·형광펜)는
+    기억하지 못해, 형광펜 뒤 Ctrl+Z 를 누르면 형광펜은 남고 마지막 글자가 지워졌다
+    (사용자 실측). 그래서 메모 상태(글자+서식 범위+체크 모드)를 통째로 스냅숏한다."""
+    def w(self, *a, **k):
+        if getattr(self, "_hist_busy", False) or not hasattr(self, "_hist_cur"):
+            return fn(self, *a, **k)
+        self._hist_sync()
+        before = self._hist_cur
+        self._hist_busy = True
+        try:
+            return fn(self, *a, **k)
+        finally:
+            self._hist_busy = False
+            self._hist_commit(before)
+    w.__name__ = fn.__name__
+    w.__doc__ = fn.__doc__
+    return w
 FONT = ("Malgun Gothic", 11)
 CHK_FONT = ("Segoe UI Symbol", 12)   # 체크박스 ☐/☑ 글꼴
 
@@ -235,7 +260,7 @@ class StickyNote(tk.Toplevel):
                             bg=self.bg, fg=NOTE_TEXT, insertbackground=NOTE_TEXT,
                             selectbackground=_shade(self.bg, 0.88), selectforeground=NOTE_TEXT,
                             relief="flat", bd=0, highlightthickness=0,
-                            padx=12, pady=8, undo=True, maxundo=-1)
+                            padx=12, pady=8, undo=False)   # [v2.12.19] 되돌리기는 _hist_* 가 직접 (서식 포함)
         self.scrollbar = tk.Scrollbar(self.body, orient="vertical", bd=0,
                                       relief="flat", highlightthickness=0,
                                       command=self.text.yview)
@@ -269,6 +294,10 @@ class StickyNote(tk.Toplevel):
         self.fmt.pack(side="bottom", fill="x", padx=(EDGE, EDGE + 2), pady=(0, EDGE),
                       before=self.body)
         self.body.pack_configure(pady=(2, 2))
+        # [v2.12.19] 되돌리기 ↶ / 다시 실행 ↷ — 서식 바 오른쪽 끝 (편집 도구끼리 한 줄에,
+        # 오른쪽 아래 ◢ 손잡이와 겹치지 않게 띄움). 먼저 pack 해 창이 좁아도 남는다.
+        self.redo_btn = self._hist_btn("↷", self._redo, padx=(0, 8))
+        self.undo_btn = self._hist_btn("↶", self._undo, padx=(0, 0))
         self._fmt_btn("B", self._toggle_bold)
         self._fmt_btn("A−", lambda: self._bump_size(-1))
         self._fmt_btn("A+", lambda: self._bump_size(1))
@@ -280,7 +309,7 @@ class StickyNote(tk.Toplevel):
             activebackground=self.bg, activeforeground=NOTE_TEXT,
             selectcolor=self.bg, highlightthickness=0, bd=0, relief="flat",
             font=("Malgun Gothic", 9), cursor="hand2", anchor="w", pady=0)
-        self.chk_btn.pack(side="left", padx=(6, 0))
+        self.chk_btn.pack(side="left", padx=(4, 0))
         # 글씨 색 / 형광펜 (사용자 요청)
         self._fmt_btn("글색", self._pick_color)
         self._fmt_btn("형광펜", self._pick_hl)
@@ -288,6 +317,7 @@ class StickyNote(tk.Toplevel):
         self._apply_spans(note)
         self._install_fmt_inherit()
         self._sync_check_styles()
+        self._hist_reset()
         self.text.bind("<Button-1>", self._on_text_click, add="+")
         self.text.bind("<Return>", self._on_text_return, add="+")
 
@@ -316,9 +346,14 @@ class StickyNote(tk.Toplevel):
         self.bind("<FocusOut>", lambda e: self.save_now())
 
         # 편집 단축키 (Ctrl+Z / Y / C / X / V / A)
+        # [v2.12.19] Caps Lock 이 켜져도 되게 대/소문자 모두, Ctrl+Shift+Z = 다시 실행
         self.text.bind("<Control-z>", self._undo)
-        self.text.bind("<Control-y>", self._redo)
+        self.text.bind("<Control-Z>",      # Caps Lock: Shift 없으면 되돌리기
+                       lambda e: self._redo() if (e.state & 1) else self._undo())
         self.text.bind("<Control-Shift-Z>", self._redo)
+        self.text.bind("<Control-Shift-z>", self._redo)
+        self.text.bind("<Control-y>", self._redo)
+        self.text.bind("<Control-Y>", self._redo)
         self.text.bind("<Control-a>", self._select_all)
         self.text.bind("<Control-b>", lambda e: (self._toggle_bold(), "break")[1])
         self.text.bind("<Control-c>", self._copy_stripped)
@@ -354,7 +389,7 @@ class StickyNote(tk.Toplevel):
     # -- 서식: 굵게 · 크기 · 체크박스 (구글 Keep식) ------------------------
     def _fmt_btn(self, label, cmd):
         lbl = tk.Label(self.fmt, text=label, bg=self.bg, fg=NOTE_MUTE,
-                       font=("Segoe UI", 9, "bold"), cursor="hand2", padx=6, pady=0)
+                       font=("Segoe UI", 9, "bold"), cursor="hand2", padx=5, pady=0)
         lbl.pack(side="left")
         lbl.bind("<Button-1>", lambda e: cmd())
         lbl.bind("<Enter>", lambda e: lbl.config(fg=NOTE_TEXT))
@@ -375,6 +410,7 @@ class StickyNote(tk.Toplevel):
         # [v2.12.6] 선택(드래그) 표시는 항상 맨 위 — 예전엔 형광펜 색이 덮어 선택이 안 보였다
         self.text.tag_raise("sel")
 
+    @_undoable
     def _set_color(self, a, b, hexcol):
         for t in list(self.text.tag_names()):
             if t.startswith("c_"):
@@ -385,6 +421,7 @@ class StickyNote(tk.Toplevel):
             self.text.tag_add(tag, a, b)
         self.text.edit_modified(True)
 
+    @_undoable
     def _set_hl(self, a, b, hexcol):
         for t in list(self.text.tag_names()):
             if t.startswith("h_"):
@@ -581,12 +618,14 @@ proc ::sstw_fmt::proxy {orig args} {
         self.text.tag_add(f"f_{weight}{size}", a, b)
         self.text.edit_modified(True)   # 자동 저장 트리거
 
+    @_undoable
     def _toggle_bold(self):
         """선택한 글자만 굵게/해제 (전체 아님 — 사용자 요청)."""
         a, b = self._fmt_range()
         w, s = self._fmt_state_at(a)
         self._set_fmt("b" if w == "n" else "n", s, a, b)
 
+    @_undoable
     def _bump_size(self, d):
         """선택한 글자의 크기만 단계 조절 (전체 아님).
         [버그 수정] 굵은 줄+안 굵은 줄을 같이 선택해 크기를 바꾸면 전부 굵어지던 문제 —
@@ -673,6 +712,7 @@ proc ::sstw_fmt::proxy {orig args} {
             pass
         return "break"
 
+    @_undoable
     def _cut_stripped(self, _e=None):
         self._copy_stripped()
         try:
@@ -683,6 +723,7 @@ proc ::sstw_fmt::proxy {orig args} {
             pass
         return "break"
 
+    @_undoable
     def _paste_stripped(self, _e=None):
         """붙여넣기 — 체크 모드면 붙은 줄에 박스를 자동으로 붙인다."""
         try:
@@ -713,16 +754,19 @@ proc ::sstw_fmt::proxy {orig args} {
         self.text.edit_modified(True)
         return "break"
 
+    @_undoable
     def _on_checkbtn(self):
         """체크박스 위젯에서 온 토글 — var 상태를 그대로 반영."""
         self.check_mode = bool(self.check_var.get())
         self._apply_check_mode()
 
+    @_undoable
     def _toggle_check(self):
         """구글 Keep '체크박스 표시' — 모든 줄을 ☐/☑ 항목으로 바꾼다."""
         self.check_mode = not self.check_mode
         self._apply_check_mode()
 
+    @_undoable
     def _apply_check_mode(self):
         n = int(self.text.index("end-1c").split(".")[0])
         for ln in range(1, n + 1):
@@ -767,6 +811,7 @@ proc ::sstw_fmt::proxy {orig args} {
         except Exception:
             return 22
 
+    @_undoable
     def _toggle_line_check(self, line):
         raw = self.text.get(f"{line}.0", f"{line}.end")
         if raw.startswith("☐ "):
@@ -927,6 +972,7 @@ proc ::sstw_fmt::proxy {orig args} {
                     w.configure(activebackground=self.bg, selectcolor=self.bg)
             except tk.TclError:
                 pass
+        self._hist_buttons()          # 흐린 화살표 색은 배경색 기준
         self.divider.configure(bg=self.border)
         self.title_entry.configure(bg=entry_bg,
                                    highlightbackground=self.border,
@@ -1038,6 +1084,7 @@ proc ::sstw_fmt::proxy {orig args} {
             if self._save_job is not None:
                 self.after_cancel(self._save_job)
             self._save_job = self.after(300, self.save_now)
+        self._hist_sync()
 
     def collect(self):
         """화면의 내용을 메모 데이터에만 반영 (파일 저장은 하지 않음)."""
@@ -1124,18 +1171,133 @@ proc ::sstw_fmt::proxy {orig args} {
             self.manager.delete_note(self)
 
     # -- 편집 단축키 -------------------------------------------------------
-    def _undo(self, _e=None):
+    # -- 되돌리기 / 다시 실행 (서식 포함) — [v2.12.19] --------------------
+    def _hist_btn(self, label, cmd, padx):
+        lbl = tk.Label(self.fmt, text=label, bg=self.bg, fg=NOTE_MUTE,
+                       font=("Segoe UI Symbol", 11), cursor="hand2", padx=3, pady=0)
+        lbl.pack(side="right", padx=padx)
+        lbl._on = False
+        lbl.bind("<Button-1>", lambda e: (cmd(), self.text.focus_set()))
+        lbl.bind("<Enter>", lambda e: lbl.config(fg=NOTE_TEXT if lbl._on else lbl["fg"]))
+        lbl.bind("<Leave>", lambda e: self._hist_buttons())
+        return lbl
+
+    def _hist_buttons(self):
+        """할 일이 없을 땐 화살표를 흐리게 (눌러도 아무 일 없음)."""
+        off = _shade(self.bg, 0.8)
+        for btn, stack in ((getattr(self, "undo_btn", None), self._undo_stack),
+                           (getattr(self, "redo_btn", None), self._redo_stack)):
+            if btn is None:
+                continue
+            btn._on = bool(stack)
+            try:
+                btn.configure(fg=NOTE_MUTE if stack else off,
+                              cursor="hand2" if stack else "arrow")
+            except tk.TclError:
+                pass
+
+    def _hist_snap(self):
+        """(글자, 서식 범위, 체크 모드, 커서) — 한글 조합 중이면 None (조합 끝나면 기록)."""
+        if self.text.tag_ranges("ime_comp"):
+            return None
+        spans = tuple(tuple(x) for x in self._collect_spans())
+        n = self.text.count("1.0", "insert", "chars")
+        ins = int(n[0]) if isinstance(n, tuple) else int(n or 0)
+        return (self.text.get("1.0", "end-1c"), spans, bool(self.check_mode), ins)
+
+    @staticmethod
+    def _same(a, b):
+        return a is not None and b is not None and a[:3] == b[:3]
+
+    def _hist_reset(self):
+        self._undo_stack, self._redo_stack = [], []
+        self._hist_busy = False
+        self._hist_kind = None
+        self._hist_t = self._hist_t0 = 0.0
+        self._hist_cur = self._hist_snap()
+        self._hist_buttons()
+
+    def _hist_push(self, state):
+        self._undo_stack.append(state)
+        if len(self._undo_stack) > HIST_MAX:
+            del self._undo_stack[0]
+        self._redo_stack.clear()
+
+    def _hist_sync(self):
+        """화면이 기록과 다르면 = 입력이 있었다. 잠깐 쉬기 전까지의 입력은 한 단계로 묶는다."""
+        if getattr(self, "_hist_busy", True) or not hasattr(self, "_hist_cur"):
+            return
+        now = self._hist_snap()
+        if now is None or self._same(now, self._hist_cur):
+            if now is not None and self._hist_cur is not None:
+                self._hist_cur = now          # 커서 위치만 최신으로
+            return
+        t = time.monotonic()
+        if (self._hist_kind != "type" or t - self._hist_t > HIST_GAP
+                or t - self._hist_t0 > HIST_BURST):
+            if self._hist_cur is not None:
+                self._hist_push(self._hist_cur)
+            self._hist_t0 = t
+        self._hist_kind, self._hist_t = "type", t
+        self._hist_cur = now
+        self._hist_buttons()
+
+    def _hist_commit(self, before):
+        """서식 작업 하나 = 되돌리기 한 단계."""
+        now = self._hist_snap()
+        if now is None:
+            return
+        if before is not None and not self._same(now, before):
+            self._hist_push(before)
+            self._hist_kind = "fmt"
+        self._hist_cur = now
+        self._hist_buttons()
+
+    def _hist_restore(self, st):
+        text, spans, check, ins = st
+        self._hist_busy = True
         try:
-            self.text.edit_undo()
-        except tk.TclError:
-            pass
+            self.text.delete("1.0", "end")
+            self.text.insert("1.0", text)
+            for t in self.text.tag_names():
+                if t.startswith(("f_", "c_", "h_")) or t in ("done", "chkbox", "chkline"):
+                    self.text.tag_remove(t, "1.0", "end")
+            self._apply_spans({"spans": [list(x) for x in spans]})
+            if bool(check) != bool(self.check_mode):
+                self.check_mode = bool(check)
+                self.check_var.set(self.check_mode)
+                self.note["check"] = self.check_mode
+                self._save_title()
+            self._sync_check_styles()
+            self.text.mark_set("insert", f"1.0+{ins}c")
+            self.text.tag_remove("sel", "1.0", "end")
+            self.text.see("insert")
+            self.text.edit_modified(True)
+            self.manager.dirty = True
+        finally:
+            self._hist_busy = False
+        self._hist_cur = self._hist_snap() or st
+        self._hist_kind = None
+        self._update_scrollbar()
+        self._hist_buttons()
+
+    def _undo(self, _e=None):
+        if self.text.tag_ranges("ime_comp"):
+            return "break"            # 한글 조합 중엔 조합부터 끝내야 한다
+        self._hist_sync()
+        if self._undo_stack:
+            self._redo_stack.append(self._hist_cur)
+            self._hist_restore(self._undo_stack.pop())
         return "break"
 
     def _redo(self, _e=None):
-        try:
-            self.text.edit_redo()
-        except tk.TclError:
-            pass
+        if self.text.tag_ranges("ime_comp"):
+            return "break"
+        self._hist_sync()
+        if self._redo_stack:
+            st = self._redo_stack.pop()
+            self._undo_stack.append(self._hist_cur)
+            self._hist_restore(st)
         return "break"
 
     def _select_all(self, _e=None):
