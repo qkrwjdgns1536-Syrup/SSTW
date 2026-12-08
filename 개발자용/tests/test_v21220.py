@@ -174,6 +174,20 @@ check("박스 바로 뒤에 친 글자 = 뒤 글자 크기", "f_b16" in t.tag_na
 nw._toggle_line_check(1)
 check("다시 해제 → ☐", t.get("1.0", "1.1") == "☐")
 
+# [v2.12.21] 메모 색 팔레트 — 🎨 바로 아래 (주 모니터 끝으로 튀지 않게)
+nw.geometry("320x280+900+300")
+root.update()
+nw._open_palette()
+root.update()
+pop = nw._palette_win
+px, py = pop.winfo_x(), pop.winfo_y()
+bx, by = nw.color_lbl.winfo_rootx(), nw.color_lbl.winfo_rooty() + nw.color_lbl.winfo_height()
+check("팔레트가 🎨 바로 아래", abs(px - (bx - 4)) <= 6 and 0 <= py - by <= 10, (px, py, bx, by))
+nw._open_palette()
+import memo as _m
+xs = _m._popup_xy(nw, nw.color_lbl, 300, 40, 1920, 1080)
+check("팝업 자리 계산 성공", xs[2] is True, xs)
+
 ok_n = sum(1 for _n, ok, _d in RESULTS if ok)
 for name, ok, detail in RESULTS:
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  → {detail!r}"))

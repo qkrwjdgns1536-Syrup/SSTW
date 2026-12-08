@@ -153,7 +153,7 @@ def apply_layered(win, colorkey=None, alpha=1.0):
 WIDGET_W, WIDGET_H = 336, 182
 MIN_W, MIN_H = 260, 170
 MAX_W, MAX_H = 820, 560
-APP_VERSION = "2.12.20"
+APP_VERSION = "2.12.21"
 def _fmt_exc(et=None, ev=None, tb=None):
     """traceback 대용 (경량) — traceback 은 inspect(zipfile/shutil/bz2/lzma, +2MB)
     를 끌어오므로 쓰지 않는다 (선서 1)"""
@@ -2236,7 +2236,8 @@ class Fullscreen(tk.Toplevel):
         time_col = c["fg_alert"] if mode != "normal" else c["time"]
         text_col = c["muted"] if mode == "normal" else (c["text_warn"] if mode == "warn" else c["text_urgent"])
         widths = [self.line_font.measure(t) for t, _ in spans]
-        x = max(0, (self.winfo_screenwidth() - sum(widths)) / 2)
+        fw = self.winfo_width() if self.winfo_width() > 1 else self.winfo_screenwidth()
+        x = max(0, (fw - sum(widths)) / 2)   # [v2.12.21] 전체화면이 놓인 모니터 폭 기준
         for (text, kind), w in zip(spans, widths):
             self._line_items.append(
                 self.line_canvas.create_text(x, 12, text=text, anchor="w",

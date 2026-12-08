@@ -100,6 +100,24 @@ def _shade(c, f):
     return _hex_of(v * f for v in _rgb(c))
 
 
+def _popup_xy(win, anchor, pw, ph, sw, sh):
+    """[v2.12.21] 작은 팝업을 anchor(버튼) 바로 아래 왼쪽 맞춤으로 — 아래가 모자라면 위로.
+    win(메모)이 있는 모니터의 작업 영역 안으로 넣는다. (x, y, 성공여부)"""
+    try:
+        from resize import work_area, clamp_in
+        ax, ay = anchor.winfo_rootx(), anchor.winfo_rooty()
+        ah = anchor.winfo_height()
+        l, t, r, b = work_area(win.winfo_rootx() + win.winfo_width() // 2,
+                               win.winfo_rooty() + 10, sw, sh)
+        x, y = ax - 4, ay + ah + 4
+        if y + ph > b - 4:
+            y = ay - ph - 4
+        x, y = clamp_in(x, y, pw, ph, (l + 4, t + 4, r - 4, b - 4))
+        return x, y, True
+    except Exception:
+        return 0, 0, False
+
+
 def _palette_of(color):
     """저장된 색으로 팔레트 항목(배경, 테두리)을 찾는다 — 못 찾으면 기본 노랑."""
     for item in NOTE_PALETTE:
@@ -941,13 +959,16 @@ proc ::sstw_fmt::proxy {orig args} {
                 pop.destroy()
 
         pop.bind("<FocusOut>", _focus_out)
-        # 위치: 메모 상단 바로 아래 (화면 밖이면 안쪽으로 보정)
+        # 위치: 🎨 바로 아래, 이 메모가 있는 모니터 안으로 — [v2.12.21] 예전엔 주 모니터
+        # 크기로 잘라, 보조 모니터 메모의 팔레트가 엉뚱한 곳(주 모니터 끝)에 떴다 (사용자 실측)
         pop.update_idletasks()
         pw, ph = pop.winfo_reqwidth(), pop.winfo_reqheight()
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        x = max(8, min(self.winfo_x() + 8, sw - pw - 8))
-        y = max(8, min(self.winfo_y() + self.header.winfo_height() + 14,
-                       sh - ph - 8))
+        x, y, ok = _popup_xy(self, self.color_lbl, pw, ph, sw, sh)
+        if not ok:
+            x = max(8, min(self.winfo_x() + 8, sw - pw - 8))
+            y = max(8, min(self.winfo_y() + self.header.winfo_height() + 14,
+                           sh - ph - 8))
         pop.geometry(f"{pw}x{ph}+{x}+{y}")
         pop.focus_set()
 
@@ -1176,10 +1197,18 @@ proc ::sstw_fmt::proxy {orig args} {
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         x = self.winfo_x() + self.winfo_width() - dw      # 메모 오른쪽 끝(✕ 근처) 정렬
         y = self.winfo_y() - dh - 8                        # 바로 위
-        if y < 8:                                          # 위가 화면 밖이면 아래쪽에
-            y = self.winfo_y() + 36
-        x = max(8, min(x, sw - dw - 8))
-        y = max(8, min(y, sh - dh - 8))
+        try:      # [v2.12.21] 이 메모가 있는 모니터 기준 (주 모니터로 끌려가지 않게)
+            from resize import work_area, clamp_in
+            l, t, r, bt = work_area(self.winfo_x() + self.winfo_width() // 2,
+                                    self.winfo_y() + 10, sw, sh)
+            if y < t + 8:
+                y = self.winfo_y() + 36
+            x, y = clamp_in(x, y, dw, dh, (l + 8, t + 8, r - 8, bt - 8))
+        except Exception:
+            if y < 8:                                      # 위가 화면 밖이면 아래쪽에
+                y = self.winfo_y() + 36
+            x = max(8, min(x, sw - dw - 8))
+            y = max(8, min(y, sh - dh - 8))
         dlg.geometry(f"{dw}x{dh}+{x}+{y}")
         dlg.grab_set()
         safe.focus_set()
